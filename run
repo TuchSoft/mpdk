@@ -4,7 +4,12 @@
 
 # Initialization function
 init() {
-    git submodule update --init --recursive
+    if [ ! -d "$ROOT" ]; then
+        echo "Error: The root directory $ROOT does not exist. Please check your setup."
+    fi
+
+    (cd $ROOT && git submodule update --init --recursive --remote)
+
     if [ $? -ne 0 ]; then
         echo "Error: Failed to update Git submodules. Please check your repository."
         return 1
@@ -12,21 +17,21 @@ init() {
 
     cp "$ROOT/local.yml" "$ROOT/moodle-docker/local.yml"
 
-    if [ ! -d "zip" ]; then
-        mkdir zip
+    if [ ! -d "$ROOT/zip" ]; then
+        mkdir "$ROOT/zip"
     fi
 
-    if [ ! -d "sites" ]; then
-        mkdir sites
+    if [ ! -d "$ROOT/sites" ]; then
+        mkdir "$ROOT/sites"
     fi
 
     echo "Project initialization complete!"
 }
 
 
-update() {
+selfupdate() {
     rm -f "$ROOT/moodle-docker/local.yml"
-    git clone
+    (cd $ROOT && git pull)
     init
 
     echo "Project update completed!"
@@ -38,17 +43,16 @@ update() {
 
 up() {
 
+
     if [ -z "$1" ]; then
         echo -e "Specifica una porta\nUso: $0 up <versione> <porta> (es. $0 up 401 8080)"
         exit 1
     fi
 
 
-    local VERSION=$1
-    local PORT=$2
+    export PORT=$1
     local BIN="$ROOT/moodle-docker/bin/"
-    local WWW="http://moodle$VERSION.test:$PORT"
-
+    local WWW="http://${PROJECT}.test:$PORT"
 
     # Check if the port is already in use
     if is_port_in_use "$PORT"; then
@@ -65,73 +69,163 @@ up() {
         cp "$ROOT/moodle-docker/config.docker-template.php" "$MOODLE_PATH/config.php"
 
         # Start Moodle with Docker
-        moodle_docker "up -d"
+        dd "up -d"
 
         # Install moodle-plugin-ci
-        echo "Installing moodle-plugin-ci..."
         exec "curl -O https://getcomposer.org/composer.phar"
         exec "cp composer.phar /usr/local/bin/composer"
         exec "chmod +x /usr/local/bin/composer"
-        exec "curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash"
-        exec "~/.nvm/nvm.sh install lts"
-        exec "ln -s ~/.nvm/versions/node/v22.17.1/bin/* /usr/local/bin/"
+
+        exec "curl -fsSL https://deb.nodesource.com/setup_lts.x | bash"
+        exec "apt update -y && apt install -y nodejs"
+
         exec "/usr/local/bin/composer create-project moodlehq/moodle-plugin-ci /var/www/moodle-plugin-ci ^4"
         exec "ln -s /var/www/moodle-plugin-ci/bin/moodle-plugin-ci /usr/local/bin/moodle-plugin-ci"
 
         # Install dependencies
-        echo "Installing Moodle dependencies..."
         exec "/usr/local/bin/composer -d /var/www/html install"
 
         # Ensure vendor files are executable (on the host)
-        echo "Setting execute permissions for vendor binaries..."
         sudo chmod -R +x "$MOODLE_PATH/vendor/bin/"
 
         # Init Behat
-        echo "Initializing Behat..."
         exec "php admin/tool/behat/cli/init.php --disable-composer=1"
-        
+
         # Init PHPUnit
-        echo "Initializing PHPUnit..."
         exec "php admin/tool/phpunit/cli/init.php --disable-composer=1"
 
         #Intall custom codestyle
-        moodle_docker "cp $ROOT/moodle-cs.xml webserver:/var/www/"
+        dd "cp $ROOT/moodle-cs.xml webserver:/var/www/"
 
     else
         echo "Running in DEVELOPMENT mode"
 
-        # Remove existing config.php if it exists
-        if [ -f "$MOODLE_PATH/config.php" ]; then
-            echo "Removing existing config.php..."
-            rm -rf "$MOODLE_PATH/config.php"
+        local FRESH=false
+        if has_flag "--fresh" "$@"; then
+            FRESH=true
         fi
 
-        # Start Docker containers for development mode
-        
-       moodle_tuchsoft "up -d"
+        export PROJECT
+        export MOODLE_WEB_ROOT="$MOODLE_PATH"
+        export MOODLE_WEB_PORT="${PORT:-NULL}"
+        local COMPOSE_ARGS=(-f "$ROOT/phpmoodle/docker-compose.yml" -p "$PROJECT")
 
-        # Install Moodle database
-        echo "Installing Moodle database for $PROJECT..."
-        moodle_tuchsoft "exec server php admin/cli/install.php \
-            --non-interactive \
-            --agree-license \
-            --fullname=\"$PROJECT\" \
-            --shortname=\"$PROJECT\" \
-            --summary=\"$PROJECT Docker moodle site\" \
-            --adminpass=\"test\" \
-            --adminemail=\"admin@example.com\" \
-            --supportemail=\"support@example.com\" \
-            --dbtype=\"pgsql\" \
-            --dbhost=\"database\" \
-            --dbname=\"moodle\" \
-            --dbuser=\"moodle\" \
-            --dbpass=\"moodle\" \
-            --dbport=\"moodle\" \
-            --wwwroot=\"$WWW\""
-        echo "ADMIN PASSWORD: test"
-        echo "Opening Moodle in browser: $WWW"
-        open "$WWW"
+        if [ "$FRESH" = "true" ]; then
+            echo "Fresh start: rimuovo container, volumi e config.php..."
+            dd "down -v" || true
+            rm -f "$MOODLE_PATH/config.php"
+        fi
+
+        local INSTANCE_EXISTS=false
+        if docker ps -aq -f "name=^${PROJECT}-webserver-" | grep -q .; then
+            INSTANCE_EXISTS=true
+        fi
+
+        if [ "$INSTANCE_EXISTS" = "true" ]; then
+            echo "Istanza esistente trovata, riavvio..."
+            dd "up -d"
+            wait_for_db "${COMPOSE_ARGS[@]}"
+            if is_db_ready "${COMPOSE_ARGS[@]}"; then
+                echo "Database OK."
+            else
+                echo "Errore: l'istanza esiste ma il database non è pronto o è vuoto."
+                echo "Usa --fresh per reinstallare da zero oppure verifica manualmente i volumi."
+                exit 1
+            fi
+        else
+            echo "Avvio nuova istanza e installazione Moodle..."
+            dd "up -d --build"
+            wait_for_db "${COMPOSE_ARGS[@]}"
+            rm -f "$MOODLE_PATH/config.php"
+            install_moodle_dev "$WWW"
+        fi
+
+        ensure_host_in_gas_mask "${PROJECT}.test"
+        open_moodle "$WWW"
     fi
+}
+
+uplugin() {
+    if [ -z "$3" ]; then
+        echo -e "Specifica i parametri\nUso: $0 uplugin <versione> <porta> <path_locale_plugin> <path_in_moodle>"
+        echo -e "Es:  $0 uplugin 502 8502 ~/Progetti/mio_blocco blocks/mio_blocco"
+        exit 1
+    fi
+
+    require_dev_version "uplugin"
+
+    local FRESH=false
+    if has_flag "--fresh" "$@"; then
+        FRESH=true
+    fi
+
+    export PORT=$1
+
+    # Use the base version number for the Moodle zip name
+    local MOODLE_VERSION_BASE="${VERSION%%_*}"
+    export MOODLE_ZIP_NAME="moodle-latest-${MOODLE_VERSION_BASE}.zip"
+
+    export PLUGIN_LOCAL_PATH=$(readlink -f "$2")
+    export PLUGIN_TARGET_PATH="$3"
+
+    if [ ! -d "$PLUGIN_LOCAL_PATH" ]; then
+        echo "Errore: il path locale del plugin non esiste: $PLUGIN_LOCAL_PATH"
+        exit 1
+    fi
+
+    # Derive a unique project name from the Moodle plugin path so each plugin
+    # gets its own isolated containers and volumes.
+    local PLUGIN_SUFFIX=$(echo "$PLUGIN_TARGET_PATH" | tr '/' '-')
+    PROJECT="moodle${VERSION}-${PLUGIN_SUFFIX}"
+    export COMPOSE_PROJECT_NAME=$PROJECT
+    export MOODLE_WEB_ROOT="$MOODLE_PATH"
+    export MOODLE_WEB_PORT="${PORT:-NULL}"
+
+    local WWW="http://${PROJECT}.test:$PORT"
+
+    if is_port_in_use "$PORT"; then
+        echo "Port $PORT is IN USE."
+        exit 1
+    fi
+
+    echo "Avvio ambiente super-veloce per sviluppo plugin (Moodle $VERSION)..."
+    echo "Montaggio isolato: $PLUGIN_LOCAL_PATH -> /var/www/html/$PLUGIN_TARGET_PATH"
+
+    local COMPOSE_ARGS=(-f "$ROOT/phpmoodle/docker-compose.yml" -f "$ROOT/phpmoodle/docker-compose.plugin.yml" -p "$COMPOSE_PROJECT_NAME")
+
+    if [ "$FRESH" = "true" ]; then
+        echo "Fresh start: rimuovo container, volumi e config.php..."
+        docker compose "${COMPOSE_ARGS[@]}" down -v || true
+    fi
+
+    local INSTANCE_EXISTS=false
+    if docker ps -aq -f "name=^${COMPOSE_PROJECT_NAME}-webserver-" | grep -q .; then
+        INSTANCE_EXISTS=true
+    fi
+
+    if [ "$INSTANCE_EXISTS" = "true" ]; then
+        echo "Istanza esistente trovata, riavvio..."
+        docker compose "${COMPOSE_ARGS[@]}" up -d
+        wait_for_db "${COMPOSE_ARGS[@]}"
+        if is_db_ready "${COMPOSE_ARGS[@]}"; then
+            echo "Database OK."
+        else
+            echo "Errore: l'istanza esiste ma il database non è pronto o è vuoto."
+            echo "Usa --fresh per reinstallare da zero oppure verifica manualmente i volumi."
+            exit 1
+        fi
+    else
+        echo "Avvio nuova istanza e installazione Moodle..."
+        docker compose "${COMPOSE_ARGS[@]}" up -d --build
+        wait_for_db "${COMPOSE_ARGS[@]}"
+        # Only the root config.php is generated by the installer. In Moodle 5.1+
+        # public/config.php is a core file that loads it from the public docroot.
+        docker compose "${COMPOSE_ARGS[@]}" exec -T webserver rm -f /var/www/html/config.php
+        install_moodle_dev "$WWW"
+    fi
+
+    ensure_host_in_gas_mask "${PROJECT}.test"
+    open_moodle "$WWW"
 }
 
 
@@ -149,11 +243,11 @@ check() {
     fi
 
 
-   
-   
-   PLUGIN="/var/www/html/$PLUGIN"
 
-    moodle-plugin-ci "validate  -n $PLUGIN"     
+
+   local PLUGIN=$(get_plugin_path "$1")
+
+    moodle-plugin-ci "validate  -n $PLUGIN"
     moodle-plugin-ci "mustache  -n $PLUGIN"
     moodle-plugin-ci "savepoints -n  $PLUGIN"
     moodle-plugin-ci "phplint  -n $PLUGIN"
@@ -177,9 +271,9 @@ test() {
         echo "Devi usare una versione '_testing' per eseguire i check"
         exit 1
     fi
-   
+
    CMD="exec webserver moodle-plugin-ci"
-   PLUGIN="/var/www/html/$PLUGIN"
+   local PLUGIN=$(get_plugin_path "$1")
 
     moodle-plugin-ci "phpunit -n $PLUGIN"
     moodle-plugin-ci "behat -n $PLUGIN"
@@ -192,13 +286,13 @@ js() {
         exit 1
     fi
 
-    local PLUGIN=$1
+    local PLUGIN=$(get_plugin_path "$1")
 
     if [[ ! "$VERSION" =~ "_testing" ]]; then
         echo "Devi usare una versione '_testing' per eseguire il comando"
         exit 1
     fi
-   
+
 
     moodle-plugin-ci "grunt -n -t amd -t yui -m /var/www/html $2 $PLUGIN"
 }
@@ -210,13 +304,13 @@ fix() {
         exit 1
     fi
 
-    local PLUGIN=$1
+    local PLUGIN=$(get_plugin_path "$1")
 
     if [[ ! "$VERSION" =~ "_testing" ]]; then
         echo "Devi usare una versione '_testing' per eseguire il comando"
         exit 1
     fi
-   
+
 
     moodle-plugin-ci "phpcbf -s /var/www/moodle-cs.xml -n $PLUGIN"
 }
@@ -236,33 +330,44 @@ moodle_plugin_ci () {
     exec "moodle-plugin-ci $@"
 }
 
+
+moosh() {
+    if [ -z "$1" ]; then
+        echo -e "Specifica un comando\nUso: $0 moosh <comando> [opzioni] (es. $0 moosh course-list)"
+        exit 1
+    fi
+
+    if [[ "$VERSION" =~ "_testing" ]]; then
+        echo "Devi usare una versione di Moodle DEVELOPING per eseguire il comando"
+    fi
+
+     exec "moosh $@"
+}
+
+
 exec() {
     if [ -z "$1" ]; then
         echo -e "Specifica un comando\nUso: $0 exec <comando> (es. $0 exec phpunit)"
         exit 1
     fi
 
-    if [[ ! "$VERSION" =~ "_testing" ]]; then
-        moodle_tuchsoft "exec server $@"
-    else
-        moodle_docker "exec webserver $@"
-    fi
+    dd "exec webserver $@"
 
-   
 }
 
 
 install_xdebug() {
-    if [[ ! "$VERSION" =~ "_testing" ]]; then
+    if [[ "$VERSION" =~ "_testing" ]]; then
         echo "Xdebug is already installed in the development version."
-        exit 0
+    else
+        exec "pecl install xdebug"
+        dd cp "$ROOT/phpmoodle/xdebug.ini" webserver:/usr/local/etc/php/conf.d/
+        exec "docker-php-ext-enable xdebug"
+        dd restart webserver
     fi
-    
-    exec "pecl install xdebug"
-    moodle-docker cp "$ROOT/xdebug.ini" webserver:/usr/local/etc/php/conf.d/
-    exec "docker-php-ext-enable xdebug"
-    moodle-docker restart webserver
-    
+
+   echo "Add a Server configuration with name and host '$PROJECT' under settings > PHP > Servers."
+
 }
 
 
@@ -272,7 +377,111 @@ install_xdebug() {
 
 
 
+# --- Shared Helpers ---
+
+# Checks if a flag is present in the given arguments.
+# Usage: has_flag <flag> [args...]
+has_flag() {
+    local flag="$1"
+    shift
+    for arg in "$@"; do
+        if [ "$arg" = "$flag" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Waits until PostgreSQL inside the database container is ready.
+# Usage: wait_for_db <docker-compose-args...>
+wait_for_db() {
+    echo "Aspetto che il database sia pronto..."
+    until docker compose "$@" exec -T database pg_isready -U moodle >/dev/null 2>&1; do
+        sleep 2
+    done
+}
+
+# Checks if the Moodle database has been initialized (mdl_course exists).
+# Usage: is_db_ready <docker-compose-args...>
+is_db_ready() {
+    docker compose "$@" exec -T database psql -U moodle -d moodle -c "SELECT 1 FROM mdl_course LIMIT 1" >/dev/null 2>&1
+}
+
+# Ensures the given hostname is present in the Gas Mask hosts file.
+# Usage: ensure_host_in_gas_mask <hostname>
+ensure_host_in_gas_mask() {
+    local HOST="$1"
+    local HOSTS_FILE="/Users/mattiabonzi/Library/Gas Mask/Local/Moodle versions - local.hst"
+
+    if [ ! -f "$HOSTS_FILE" ]; then
+        echo "Attenzione: file hosts Gas Mask non trovato: $HOSTS_FILE"
+        return 1
+    fi
+
+    if grep -qF "$HOST" "$HOSTS_FILE"; then
+        return 0
+    fi
+
+    echo "Aggiungo host $HOST a $HOSTS_FILE"
+    echo "127.0.0.1 $HOST" >> "$HOSTS_FILE"
+}
+
+# Installs Moodle in development mode using the standard CLI installer.
+# Usage: install_moodle_dev <wwwroot>
+install_moodle_dev() {
+    local WWW=$1
+    exec "php admin/cli/install.php \
+        --non-interactive \
+        --agree-license \
+        --wwwroot=$WWW \
+        --fullname=$PROJECT \
+        --shortname=$PROJECT \
+        --summary=$PROJECT \
+        --adminpass=test \
+        --adminemail=admin@example.com \
+        --supportemail=support@example.com \
+        --dbtype=pgsql \
+        --dbhost=database \
+        --dbname=moodle \
+        --dbuser=moodle \
+        --dbpass=moodle \
+        --dbport=5432"
+    echo "ADMIN PASSWORD: test"
+}
+
+# Opens the given URL in the default browser.
+# Usage: open_moodle <wwwroot>
+open_moodle() {
+    open "$1"
+}
+
+# Ensures the current VERSION is not a _testing variant.
+# Usage: require_dev_version <command_name>
+require_dev_version() {
+    if [[ "$VERSION" =~ "_testing" ]]; then
+        echo "Errore: il comando '$1' è disponibile solo per le versioni di sviluppo, non per '_testing'."
+        exit 1
+    fi
+}
+
 # --- Private Functions ---
+
+
+# Funzione per calcolare dinamicamente il percorso del plugin (compatibilità Moodle 5.1+)
+get_plugin_path() {
+    local raw_plugin=$1
+    local base_html="/var/www/html"
+
+    # MOODLE_PATH è già definita globalmente nello script principale
+    if [ -d "$MOODLE_PATH/public" ]; then
+        # Rimuove "public/" dall'input se l'utente lo ha digitato per sbaglio
+        local clean_plugin=$(echo "$raw_plugin" | sed 's|^public/||')
+        echo "$base_html/public/$clean_plugin"
+    else
+        echo "$base_html/$raw_plugin"
+    fi
+}
+
 
 # Function to check if a command exists
 command_exists() {
@@ -293,27 +502,26 @@ is_port_in_use() {
 }
 
 
-moodle_docker() {
+
+
+
+dd() {
     export COMPOSE_PROJECT_NAME=$PROJECT
-    export MOODLE_DOCKER_WWWROOT="$ROOT/$VERSION"
-    export MOODLE_DOCKER_DB=pgsql
-    export MOODLE_DOCKER_WWWROOT="$MOODLE_PATH"
-    export MOODLE_WEB_PORT="${PORT:-NULL}"
-    
-    $ROOT/moodle-docker/bin/moodle-docker-compose $@
+
+    if [[ ! "$VERSION" =~ "_testing" ]]; then
+        export MOODLE_WEB_ROOT="$MOODLE_PATH"
+        export MOODLE_WEB_PORT="${PORT:-NULL}"
+
+        docker compose -f "$ROOT/phpmoodle/docker-compose.yml" -p $PROJECT $@
+    else
+        export MOODLE_DOCKER_WWWROOT="$ROOT/$VERSION"
+        export MOODLE_DOCKER_DB=pgsql
+        export MOODLE_DOCKER_WWWROOT="$MOODLE_PATH"
+        export MOODLE_WEB_PORT="${PORT:-NULL}"
+
+        $ROOT/moodle-docker/bin/moodle-docker-compose $@
+    fi
 }
-
-
-moodle_tuchsoft() {
-    export MOODLE_WEB_ROOT="$MOODLE_PATH" 
-    export MOODLE_WEB_PORT="${PORT:-NULL}"
-
-    docker compose -f "$ROOT/phpmoodle/docker-compose.yml" -p "$PROJECT" $@
-}
-
-
-
-
 
 
 
@@ -329,24 +537,44 @@ if ! command_exists netstat && ! command_exists lsof; then
     exit 1
 fi
 
+#Super globals
+COMMAND=$1
+VERSION=$2
+ROOT=$( dirname $(readlink -f "$0" ))
+
+GENERAL_FUNCTIONS=("init", "selfupdate")
+
+if [[ " ${GENERAL_FUNCTIONS[@]} " =~ " ${COMMAND} " ]]; then
+    "$COMMAND" "$@"
+    exit 0
+fi
+
+
 USE="Uso: $0 <comando> <versione> [argomenti]"
-if [ -z "$1" ]; then
+if [ -z "$COMMAND" ]; then
     echo -e "Specifica un comando\n$USE"
     exit 1
     fi
 
-if [ -z "$2" ]; then
+if [ -z "$VERSION" ]; then
     echo -e "Specifica una versione\n$USE"
     exit 1
 fi
 
 
 # Globals
-ROOT="/Users/mattiabonzi/Progetti/Moodle_versions"
-COMMAND=$1
-VERSION=$2
 MOODLE_PATH="$ROOT/sites/$VERSION"
-PROJECT="moodle-$VERSION"
+PROJECT="moodle$VERSION"
+
+# Select DB version based on Moodle version requirements
+MOODLE_VERSION_BASE="${VERSION%%_*}"
+case "$MOODLE_VERSION_BASE" in
+    405) MOODLE_DOCKER_DB_VERSION=13 ;;
+    500) MOODLE_DOCKER_DB_VERSION=14 ;;
+    502) MOODLE_DOCKER_DB_VERSION=16 ;;
+    *)   MOODLE_DOCKER_DB_VERSION=15 ;;
+esac
+export MOODLE_DOCKER_DB_VERSION
 
 # Validate project directory
 if [ ! -d "$MOODLE_PATH" ]; then
@@ -357,9 +585,9 @@ fi
 # Shift arguments so that $1, $2, etc., now refer to the arguments *after* the command
 shift 2
 
-FUNCTION_CALL_COMMANDS=("up" "test" "check" "js" "fix" "ci" "exec")
+FUNCTIONS=("up" "test" "check" "js" "fix" "ci" "exec" "uplugin" "moosh" "install_xdebug")
 
-if [[ " ${FUNCTION_CALL_COMMANDS[@]} " =~ " ${COMMAND} " ]]; then
+if [[ " ${FUNCTIONS[@]} " =~ " ${COMMAND} " ]]; then
     "$COMMAND" "$@"
     exit 0
 fi
@@ -370,7 +598,7 @@ case "$COMMAND" in
         ;;
     *)
         echo -e "Comando non riconosciuto: '$COMMAND'\n$USE"
-        echo -e "Comandi disponibili: ${FUNCTION_CALL_COMMANDS[*]}, restart, down"
+        echo -e "Comandi disponibili: ${FUNCTIONS[*]}, restart, down"
         exit 1
         ;;
 esac
