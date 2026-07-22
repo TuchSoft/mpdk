@@ -68,21 +68,33 @@ is_port_in_use() {
     fi
 }
 
-ensure_host_in_gas_mask() {
+# Ensures hostname is present in system /etc/hosts (via Gas Mask).
+# Adds to Gas Mask file if needed, then exits with audio alert if sync required.
+# Usage: ensure_host <hostname>
+ensure_host() {
     local HOST="$1"
-    local HOSTS_FILE="/Users/mattiabonzi/Library/Gas Mask/Local/Moodle versions - local.hst"
+    local GAS_MASK_FILE="/Users/mattiabonzi/Library/Gas Mask/Local/Moodle versions - local.hst"
+    local SYSTEM_HOSTS="/etc/hosts"
+    local ENTRY="127.0.0.1 $HOST"
 
-    if [ ! -f "$HOSTS_FILE" ]; then
-        echo "Warning: Gas Mask hosts file not found: $HOSTS_FILE" >&2
-        return 1
-    fi
-
-    if grep -qF "$HOST" "$HOSTS_FILE"; then
+    # Already in system hosts - all good
+    if grep -qF "$HOST" "$SYSTEM_HOSTS"; then
         return 0
     fi
 
-    echo "Adding host $HOST to $HOSTS_FILE"
-    echo "127.0.0.1 $HOST" >>"$HOSTS_FILE"
+    # Add to Gas Mask file if not present
+    if [ -f "$GAS_MASK_FILE" ] && ! grep -qF "$HOST" "$GAS_MASK_FILE"; then
+        echo "Adding host $HOST to Gas Mask"
+        echo "$ENTRY" >>"$GAS_MASK_FILE"
+    fi
+
+    # Notify user to sync Gas Mask
+    say -v "Allison" "Please sync or start Gas Mask!"
+    echo ""
+    echo "Error: Host '$HOST' added to Gas Mask but not yet in /etc/hosts."
+    echo "Please sync or start Gas Mask to apply the change."
+    echo ""
+    exit 1
 }
 
 open_moodle() {
@@ -416,9 +428,13 @@ CI (testing instances only)
   ci    <name> -- <args...>
 
 Meta
-  init | selfupdate | help [command]
+  init | selfupdate
 
-Run 'moodle help <command>' or 'moodle <command> -h' for details.
+Reference (for LLMs and ai agents)
+  ref <readme|moosh>     Show reference document (e.g., \`moodle ref readme\` show info about this utility)
+
+Run 'moodle <command> -h' for command details.
+Run 'moodle ref <topic>' for LLM reference docs.
 EOF
 }
 
@@ -697,6 +713,10 @@ cmd_up() {
 up_dev() {
     local existing="$1"
     shift
+
+    # Check host before any build/start operations
+    ensure_host "moodle-${CFG_NAME}.test"
+
     generate_dev_override "$CFG_NAME" "$@"
 
     if [ "$existing" = 1 ]; then
@@ -716,11 +736,10 @@ up_dev() {
             die "Instance exists but the database looks empty/broken. Use --fresh to reinstall."
         fi
     else
-        compose_dev exec -T webserver sh -c 'rm -f /var/www/html/config.php /var/www/html/public/config.php' || true
+        compose_dev exec -T webserver sh -c 'rm -f /var/www/html/config.php' || true
         install_moodle_dev "http://moodle-${CFG_NAME}.test:${CFG_PORT}"
     fi
 
-    ensure_host_in_gas_mask "moodle-${CFG_NAME}.test"
     open_moodle "http://moodle-${CFG_NAME}.test:${CFG_PORT}"
 }
 
@@ -729,6 +748,10 @@ up_testing() {
     shift
     local plugins=("$@")
     local dir
+
+    # Check host before any build/start operations
+    ensure_host "moodle-${CFG_NAME}.test"
+
     dir="$(state_dir "$CFG_NAME")"
 
     if [ "${CFG_BIND:-0}" = "1" ] && [ ${#plugins[@]} -gt 0 ] && [ "$existing" = 0 ]; then
@@ -999,11 +1022,39 @@ cmd_selfupdate() {
     echo "Project update completed!"
 }
 
-cmd_help() {
-    if [ $# -ge 1 ] && declare -f "usage_$1" >/dev/null; then
-        "usage_$1"
+cmd_ref() {
+    local topic="${1:-}"
+    if [ -z "$topic" ]; then
+        echo "## Error: No reference topic specified"
+        echo ""
+        echo "**Usage:** \`moodle ref <topic>\`"
+        echo ""
+        echo "**Available topics:**"
+        for f in "$ROOT"/*-reference.md; do
+            [ -f "$f" ] || continue
+            local name
+            name=$(basename "$f" -reference.md)
+            echo "- \`$name\`"
+        done
+        exit 1
+    fi
+
+    local file="$ROOT/${topic}-reference.md"
+    if [ -f "$file" ]; then
+        cat "$file"
     else
-        usage
+        echo "## Error: Reference not found"
+        echo ""
+        echo "No reference file for topic: \`${topic}\`"
+        echo ""
+        echo "**Available topics:**"
+        for f in "$ROOT"/*-reference.md; do
+            [ -f "$f" ] || continue
+            local name
+            name=$(basename "$f" -reference.md)
+            echo "- \`$name\`"
+        done
+        exit 1
     fi
 }
 
@@ -1019,14 +1070,16 @@ main() {
     fi
 
     local COMMAND="${1:-}"
+
     if [ -z "$COMMAND" ] || [ "$COMMAND" = "-h" ] || [ "$COMMAND" = "--help" ]; then
         usage
         exit 0
     fi
+
     shift
 
     if ! declare -f "cmd_$COMMAND" >/dev/null; then
-        die "Unknown command: '$COMMAND'. See: moodle help"
+        die "Unknown command: '$COMMAND'. See: moodle --help"
     fi
 
     # -h/--help in first position: show the command's usage regardless of

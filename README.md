@@ -72,3 +72,8 @@ Run `moodle help` for the full command list, or `moodle <command> -h` for a comm
   the pristine tree, so `-P`/`sync` are disabled with it.
 - Plugins live in `~/Progetti`, named `moodle-<plugintype>_<pluginname>`, cloned from
   `tuchsoft/moodle-plugin_template`. Set up PhpStorm's local deploy against `versions/<version>/`.
+- **Hostname resolution:** Each instance runs on `moodle-<name>.test`. The `moodle up` command
+  automatically adds this hostname to **both** your Gas Mask hosts file and the system `/etc/hosts`.
+  - Gas Mask file: `~/Library/Gas Mask/Local/Moodle versions - local.hst`
+  - System hosts: `/etc/hosts` (requires sudo/Touch ID prompt on first add)
+  - Adding to `/etc/hosts` ensures the hostname resolves even when Gas Mask hasn't reloaded.
