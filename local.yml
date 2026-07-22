@@ -1,4 +1,10 @@
 services:
   webserver:
+    build:
+      context: ../
+      dockerfile: phpmoodle/test.Dockerfile
+      args:
+        BASE_IMAGE: "moodlehq/moodle-php-apache:${MOODLE_DOCKER_PHP_VERSION}"
+    image: "tuchsoft/moodle-test:${MOODLE_DOCKER_PHP_VERSION}"
     environment:
       PHP_IDE_CONFIG: "serverName=${COMPOSE_PROJECT_NAME}"

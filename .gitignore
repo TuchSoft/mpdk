@@ -1,2 +1,6 @@
-/sites
+/versions
 /zip
+/instances
+
+#Ignore the AI plans directory
+.complex_plans
