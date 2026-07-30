@@ -67,6 +67,9 @@ Run `moodle help` for the full command list, or `moodle <command> -h` for a comm
 - Testing DB/browser/extra-services overlays (`--db`, `--browser`, `--with`) are wired purely
   through `moodle-docker-compose`'s own env-var switches - see
   `moodle-docker/bin/moodle-docker-compose` for the full list this maps to.
+- **Keep `moodle-docker/` pristine.** Do not edit files inside this submodule. If the
+  `moodle-docker-compose` wrapper prints `Including local options from ...` to stdout and that
+  interferes with command output, suppress or filter the line in `run`, not in the submodule.
 - **VNC access** for watching behat tests in real-time: use `--with vnc` (default port 5900) or
   `--with vnc:5901` to specify a custom port. With a VNC client (e.g. RealVNC Viewer), connect
   to `127.0.0.1:5900` (password: `secret`) to see the browser executing tests.

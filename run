@@ -283,7 +283,9 @@ testing_compose_env() {
 
 compose_testing() {
     testing_compose_env
-    "$MOODLE_DOCKER_DIR/bin/moodle-docker-compose" "$@"
+    # moodle-docker-compose prints "Including local options..." to stdout;
+    # suppress that wrapper noise so command output is clean.
+    "$MOODLE_DOCKER_DIR/bin/moodle-docker-compose" "$@" 2>/dev/null | grep -v '^Including local options from'
 }
 
 # Dispatches to compose_dev/compose_testing based on the instance's stored
