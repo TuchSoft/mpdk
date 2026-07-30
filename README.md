@@ -7,10 +7,9 @@ moodle-plugin-ci).
 ## Layout
 
 - `run` - the `moodle` CLI (symlinked as `/usr/local/bin/moodle`)
-- `phpmoodle/` - submodule, owns the dev image (`tuchsoft/phpmoodle`)
+- `phpmoodle/` - submodule, owns the unified base images (`tuchsoft/moodle-base:${PHP_VERSION}[-oracle]`) and final Moodle image (`tuchsoft/moodle:${VERSION}-${PHP_VERSION}`) used by both dev and testing instances
 - `moodle-docker/` - submodule (`moodlehq/moodle-docker`), used for testing; kept pristine
-- `local.yml` - copied into `moodle-docker/local.yml` by `moodle init`; bakes the CI toolchain
-  (composer, node, moodle-plugin-ci) into the testing image via moodle-docker's own hook
+- `local.yml` - copied into `moodle-docker/local.yml` by `moodle init`; overrides moodle-docker's webserver image to use the unified `tuchsoft/moodle:${VERSION}-${PHP_VERSION}` image
 - `zip/` - canonical Moodle version zips (`moodle-latest-<version>.zip`); the image build context
 - `versions/<version>/` - ONE pristine, unzipped tree per version, derived from `zip/`. Read-only:
   used for PhpStorm indexing and as the seed source for testing instances. Never written to.
@@ -24,10 +23,10 @@ moodle-plugin-ci).
 
 - An instance is identified by a **name**, not a version. `moodle up <name> -v <version> -p <port>`
   creates it; the version is a stored property from then on, reused by every later command.
-- Two worlds: **dev** (`tuchsoft/phpmoodle`, live plugin editing) and **testing**
-  (`moodlehq/moodle-docker`, phpunit/behat/moodle-plugin-ci). Chosen once at creation via `-t`.
-- `-P local:target` differs by world: dev = live bind mount; testing = one-shot copy at `up`,
-  refreshed with `moodle sync <name>`.
+- Both **dev** and **testing** instances run on the same unified Docker image (`tuchsoft/moodle:${VERSION}-${PHP_VERSION}`), built on-the-fly by `moodle up` from a base image (`tuchsoft/moodle-base:${PHP_VERSION}`) containing moosh, moodle-plugin-ci, Node.js/npm, xdebug, and PHP extensions.
+- The only difference between dev and testing is how plugins are delivered: **dev** uses live bind mounts (`-P`); **testing** uses a copy-seed tree refreshed with `moodle sync <name>`.
+- Mode-agnostic commands (`moosh`, `check`, `fix`, `ci`, `js`, `style`, `grunt`) work identically on both dev and testing instances.
+- Restricted commands/options: `moodle xdebug` is dev-only; `moodle sync`, `--with`, `--browser`, and `--bind` are testing-only.
 
 ## Common commands
 
@@ -46,26 +45,25 @@ moodle down main                                 # stop (state kept)
 moodle destroy feat                              # stop + remove containers/volumes/state
 
 moodle exec main -- bash                         # shell into the webserver container
-moodle moosh main -- course-list                 # dev only
+moodle moosh main -- course-list                 # dev or testing
 moodle xdebug main                               # dev only
 
-moodle sync ci -P ~/Progetti/local_x:local/x     # copy a plugin into a testing instance
-moodle check ci local/x                          # static checks (phpcs/phpmd/mustache/...)
+moodle sync ci -P ~/Progetti/local_x:local/x     # copy a plugin into a testing instance (testing only)
+moodle check main local/x                        # static checks (phpcs/phpmd/mustache/...)
 moodle test ci local/x local/y                   # phpunit + behat, one or more plugins
-moodle js ci local/x
-moodle fix ci local/x
-moodle ci ci -- validate local/x                 # raw moodle-plugin-ci passthrough
+moodle js main local/x                           # compile AMD/YUI JS
+moodle style main local/x                        # compile CSS
+moodle fix main local/x                          # auto-fix code style
+moodle ci main -- validate local/x               # raw moodle-plugin-ci passthrough
+moodle grunt main -- watch                       # run npx grunt from Moodle root
 ```
 
 Run `moodle help` for the full command list, or `moodle <command> -h` for a command's options.
 
 ## Notes
 
-- Dev DB flavour (`--db pgsql|mysql|mariadb|mssql|oracle`) is a compose profile in
-  `phpmoodle/docker-compose.yml`; `oracle` also selects the `-oracle` base image tag
-  (see `phpmoodle/build.sh`), which compiles the `oci8` PHP extension - slower to build,
-  and Oracle's client has historically weak arm64 (Apple Silicon) support. Non-oracle flavours
-  are unaffected and stay on the fast default image.
+- **Image architecture:** `phpmoodle/Dockerfile` builds base images (`tuchsoft/moodle-base:${PHP_VERSION}` and `-oracle`) from `moodlehq/moodle-php-apache`, bundling moosh, moodle-plugin-ci, the correct Node.js/npm major version per Moodle version, xdebug, and PHP extensions. `phpmoodle/dev.Dockerfile` builds the final `tuchsoft/moodle:${VERSION}-${PHP_VERSION}` image on-the-fly during `moodle up` by extracting the Moodle zip and running `npm install`.
+- **Oracle DB support:** `--db oracle` selects the `-oracle` base image tag, which compiles the `oci8` PHP extension - slower to build, and Oracle's client has historically weak arm64 (Apple Silicon) support. Non-oracle flavours stay on the fast default base image.
 - Testing DB/browser/extra-services overlays (`--db`, `--browser`, `--with`) are wired purely
   through `moodle-docker-compose`'s own env-var switches - see
   `moodle-docker/bin/moodle-docker-compose` for the full list this maps to.

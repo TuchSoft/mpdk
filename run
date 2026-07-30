@@ -25,9 +25,9 @@ MOODLE_DOCKER_DIR="$ROOT/moodle-docker"
 # PHP pinned to the highest version each Moodle release supports.
 # PG = PostgreSQL major version to use in dev/pgsql and testing/pgsql.
 
-profile_405() { PHP=8.3; PG=13; }   # Moodle 4.5       -> PHP 8.1-8.3
-profile_500() { PHP=8.4; PG=14; }   # Moodle 5.0       -> PHP 8.1-8.4
-profile_502() { PHP=8.4; PG=16; }   # Moodle 5.0.2/5.2 -> PHP 8.2-8.4
+profile_405() { PHP=8.3; PG=13; NODE_VERSION=18; }   # Moodle 4.5       -> PHP 8.1-8.3
+profile_500() { PHP=8.4; PG=14; NODE_VERSION=20; }   # Moodle 5.0       -> PHP 8.1-8.4
+profile_502() { PHP=8.4; PG=16; NODE_VERSION=20; }   # Moodle 5.0.2/5.2 -> PHP 8.2-8.4
 
 load_profile() {
     local version="$1"
@@ -36,7 +36,9 @@ load_profile() {
     fi
     PHP=""
     PG=""
+    NODE_VERSION=""
     "profile_$version"
+    export NODE_VERSION
 }
 
 # Whether this version's docroot is versions/<v>/public (Moodle 5.1+ layout).
@@ -141,6 +143,13 @@ get_plugin_path() {
     fi
 }
 
+# Plugin path relative to Moodle root, stripping any leading public/.
+# Used for grunt commands in dev mode.
+get_plugin_root() {
+    local raw="$1"
+    echo "${raw#public/}"
+}
+
 
 # --- Instance state persistence (instances/<name>/config.env) ---
 
@@ -202,6 +211,7 @@ dev_compose_env() {
     else
         export BASE_TAG="$PHP"
     fi
+    export NODE_VERSION
 
     local dir
     dir="$(state_dir "$CFG_NAME")"
@@ -226,6 +236,12 @@ testing_compose_env() {
     export COMPOSE_PROJECT_NAME="moodle-${CFG_NAME}"
     export MOODLE_DOCKER_DB="${CFG_DB:-pgsql}"
     export MOODLE_DOCKER_PHP_VERSION="$PHP"
+    if [ "${CFG_DB:-pgsql}" = "oracle" ]; then
+        export BASE_TAG="${PHP}-oracle"
+    else
+        export BASE_TAG="$PHP"
+    fi
+    export NODE_VERSION
     if [ "${CFG_DB:-pgsql}" = "pgsql" ]; then
         export MOODLE_DOCKER_DB_VERSION="$PG"
     else
@@ -421,16 +437,18 @@ Lifecycle
 
 Working with an instance
   exec <name> -- <cmd...>
-  moosh <name> -- <args...>          (dev only)
+  moosh <name> -- <args...>
   sync <name> [-P local:target...]   (testing only)
   xdebug <name>                      (dev only)
 
-CI (testing instances only)
+Code/frontend checks (both dev and testing)
   check <name> <plugin>
   test  <name> <plugin>...
   js    <name> <plugin> [--force]
+  style <name> <plugin>
   fix   <name> <plugin>
   ci    <name> -- <args...>
+  grunt <name> -- <args...>
 
 Meta
   init | selfupdate | availablehost
@@ -509,7 +527,7 @@ usage_moosh() {
 Usage: moodle moosh <name> -- <args...>
 
 Full command list: moodle ref moosh
-Run moosh inside a dev instance.
+Run moosh inside a dev or testing instance.
 EOF
 }
 
@@ -536,7 +554,7 @@ usage_check() {
 Usage: moodle check <name> <plugin>
 
 Run static checks (phpcs/phpmd/mustache/phplint/...) against a plugin in a
-testing instance.
+dev or testing instance.
 EOF
 }
 
@@ -552,7 +570,7 @@ usage_js() {
     cat <<'EOF'
 Usage: moodle js <name> <plugin> [--force]
 
-Run grunt (amd/yui) for a plugin in a testing instance.
+Run grunt (amd/yui) for a plugin in a dev or testing instance.
 EOF
 }
 
@@ -560,7 +578,7 @@ usage_fix() {
     cat <<'EOF'
 Usage: moodle fix <name> <plugin>
 
-Run phpcbf auto-fix for a plugin in a testing instance.
+Run phpcbf auto-fix for a plugin in a dev or testing instance.
 EOF
 }
 
@@ -568,7 +586,24 @@ usage_ci() {
     cat <<'EOF'
 Usage: moodle ci <name> -- <args...>
 
-Raw moodle-plugin-ci passthrough in a testing instance.
+Raw moodle-plugin-ci passthrough in a dev or testing instance.
+EOF
+}
+
+usage_style() {
+    cat <<'EOF'
+Usage: moodle style <name> <plugin>
+
+Run grunt (css) for a plugin in a dev or testing instance.
+EOF
+}
+
+usage_grunt() {
+    cat <<'EOF'
+Usage: moodle grunt <name> -- <args...>
+
+Generic grunt passthrough in a dev or testing instance.
+Run any grunt task directly.
 EOF
 }
 
@@ -873,7 +908,6 @@ cmd_moosh() {
     local NAME="$1"
     shift
     read_config "$NAME"
-    require_dev_instance
     [ "${1:-}" = "--" ] && shift
     [ $# -ge 1 ] || die "Specify a moosh command. See: moodle moosh -h"
 
@@ -884,7 +918,7 @@ cmd_moosh() {
          WWWROOT="/var/www/html/"
     fi
 
-    compose_dev exec -T -w "$WWWROOT" webserver moosh "$@"
+    compose_instance exec -T -w "$WWWROOT" webserver moosh "$@"
 }
 
 cmd_sync() {
@@ -946,18 +980,17 @@ cmd_check() {
         exit 1
     fi
     read_config "$1"
-    require_testing_instance
     local PLUGIN
     PLUGIN="$(get_plugin_path "$2")"
-    compose_testing exec webserver moodle-plugin-ci validate -n "$PLUGIN"
-    compose_testing exec webserver moodle-plugin-ci mustache -n "$PLUGIN"
-    compose_testing exec webserver moodle-plugin-ci savepoints -n "$PLUGIN"
-    compose_testing exec webserver moodle-plugin-ci phplint -n "$PLUGIN"
-    compose_testing exec webserver moodle-plugin-ci phpmd -n "$PLUGIN"
-    compose_testing exec webserver moodle-plugin-ci phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex="TODO:" "$PLUGIN"
-    compose_testing exec webserver moodle-plugin-ci phpdoc -n "$PLUGIN"
-    compose_testing exec webserver moodle-plugin-ci grunt -n -t gherkinlint "$PLUGIN"
-    compose_testing exec webserver moodle-plugin-ci grunt -n -t stylelint "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci validate -n "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci mustache -n "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci savepoints -n "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci phplint -n "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci phpmd -n "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex="TODO:" "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci phpdoc -n "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci grunt -n -t gherkinlint "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci grunt -n -t stylelint "$PLUGIN"
 }
 
 cmd_test() {
@@ -985,10 +1018,14 @@ cmd_js() {
     local NAME="$1" PLUGIN_ARG="$2"
     shift 2
     read_config "$NAME"
-    require_testing_instance
     local PLUGIN
     PLUGIN="$(get_plugin_path "$PLUGIN_ARG")"
-    compose_testing exec webserver moodle-plugin-ci grunt -n -t amd -t yui -m /var/www/html "$@" "$PLUGIN"
+    
+    if [ "$CFG_MODE" = "dev" ]; then
+        compose_instance exec -T -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" amd yui
+    else
+        compose_instance exec webserver moodle-plugin-ci grunt -n -t amd -t yui -m /var/www/html "$@" "$PLUGIN"
+    fi
 }
 
 cmd_fix() {
@@ -997,10 +1034,9 @@ cmd_fix() {
         exit 1
     fi
     read_config "$1"
-    require_testing_instance
     local PLUGIN
     PLUGIN="$(get_plugin_path "$2")"
-    compose_testing exec webserver moodle-plugin-ci phpcbf -s /var/www/moodle-cs.xml -n "$PLUGIN"
+    compose_instance exec webserver moodle-plugin-ci phpcbf -s /var/www/moodle-cs.xml -n "$PLUGIN"
 }
 
 cmd_ci() {
@@ -1011,10 +1047,40 @@ cmd_ci() {
     local NAME="$1"
     shift
     read_config "$NAME"
-    require_testing_instance
     [ "${1:-}" = "--" ] && shift
     [ $# -ge 1 ] || die "Specify a moodle-plugin-ci command. See: moodle ci -h"
-    compose_testing exec webserver moodle-plugin-ci "$@"
+    compose_instance exec webserver moodle-plugin-ci "$@"
+}
+
+cmd_style() {
+    if [ $# -lt 2 ]; then
+        usage_style
+        exit 1
+    fi
+    local NAME="$1" PLUGIN_ARG="$2"
+    shift 2
+    read_config "$NAME"
+    local PLUGIN
+    PLUGIN="$(get_plugin_path "$PLUGIN_ARG")"
+    
+    if [ "$CFG_MODE" = "dev" ]; then
+        compose_instance exec -T -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" css
+    else
+        compose_instance exec webserver moodle-plugin-ci grunt -n -t css -m /var/www/html "$@" "$PLUGIN"
+    fi
+}
+
+cmd_grunt() {
+    if [ $# -lt 1 ]; then
+        usage_grunt
+        exit 1
+    fi
+    local NAME="$1"
+    shift
+    read_config "$NAME"
+    [ "${1:-}" = "--" ] && shift
+    [ $# -ge 1 ] || die "Specify grunt arguments. See: moodle grunt -h"
+    compose_instance exec -T -w /var/www/html webserver npx grunt "$@"
 }
 
 cmd_init() {
