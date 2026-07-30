@@ -213,7 +213,10 @@ dev_compose_env() {
 compose_dev() {
     dev_compose_env
     docker compose "${DEV_COMPOSE_ARGS[@]}" "$@"
+
 }
+
+
 
 # Sets up env vars for the testing (moodle-docker) world. All overlay wiring
 # (--db/--browser/--with) goes through moodle-docker-compose's own env-var
@@ -239,7 +242,7 @@ testing_compose_env() {
 
     unset MOODLE_DOCKER_PHPUNIT_EXTERNAL_SERVICES MOODLE_DOCKER_BBB_MOCK \
         MOODLE_DOCKER_MATRIX_MOCK MOODLE_DOCKER_MLBACKEND MOODLE_DOCKER_BEHAT_FAILDUMP \
-        MOODLE_DOCKER_APP_VERSION
+        MOODLE_DOCKER_APP_VERSION MOODLE_DOCKER_SELENIUM_VNC_PORT
     local w
     IFS=',' read -ra _withs <<<"${CFG_WITH:-}"
     for w in "${_withs[@]}"; do
@@ -254,6 +257,8 @@ testing_compose_env() {
             export MOODLE_DOCKER_BEHAT_FAILDUMP="$(state_dir "$CFG_NAME")/behatfaildumps"
             ;;
         app:*) export MOODLE_DOCKER_APP_VERSION="${w#app:}" ;;
+        vnc) export MOODLE_DOCKER_SELENIUM_VNC_PORT=5900 ;;
+        vnc:*) export MOODLE_DOCKER_SELENIUM_VNC_PORT="${w#vnc:}" ;;
         *) die "Unknown --with overlay: $w" ;;
         esac
     done
@@ -307,8 +312,8 @@ db_check_ready() {
     local svc
     svc="$(db_service_name)"
     case "${CFG_DB:-pgsql}" in
-    pgsql) compose_dev exec -T "$svc" pg_isready -U moodle >/dev/null 2>&1 ;;
-    mysql | mariadb) compose_dev exec -T "$svc" mysqladmin ping --silent >/dev/null 2>&1 ;;
+    pgsql) compose_dev exec -T "$svc" pg_isready -h 127.0.0.1 -U moodle >/dev/null 2>&1 ;;
+    mysql | mariadb) compose_dev exec -T "$svc" mysqladmin ping -h 127.0.0.1 --silent >/dev/null 2>&1 ;;
     mssql) compose_dev exec -T "$svc" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "Moodle#2024" -Q "SELECT 1" >/dev/null 2>&1 ;;
     oracle) compose_dev exec -T "$svc" healthcheck.sh >/dev/null 2>&1 ;;
     *) die "Unknown DB flavour: $CFG_DB" ;;
@@ -428,9 +433,9 @@ CI (testing instances only)
   ci    <name> -- <args...>
 
 Meta
-  init | selfupdate
+  init | selfupdate | availablehost
 
-Reference (for LLMs and ai agents)
+Reference (for LLMs and ai agents, read before use)
   ref <readme|moosh>     Show reference document (e.g., \`moodle ref readme\` show info about this utility)
 
 Run 'moodle <command> -h' for command details.
@@ -453,7 +458,7 @@ Options:
   -t, --testing                  Create a testing instance (moodle-docker) instead of dev (phpmoodle)
       --fresh                    Recreate from zero (drops containers, volumes, instance state)
       --db <flavour>             pgsql (default) | mysql | mariadb | mssql | oracle
-      --with <x,y,...>           testing only: extras,bbb,matrix,mlbackend,faildump,app:<version>
+      --with <x,y,...>           testing only: extras,bbb,matrix,mlbackend,faildump,app:<version>,vnc[:port]
       --browser <b>              testing only: firefox (default) | chrome
       --bind                     testing only: bind versions/<v> directly instead of copy-seeding
   -h, --help                     Show this help
@@ -462,6 +467,7 @@ Examples:
   moodle up main -v 502 -p 8080
   moodle up feat -v 502 -p 8081 -P ~/Progetti/local_x:local/x
   moodle up ci -v 502 -t -p 8580 --db mariadb --browser chrome --with faildump
+  moodle up ci -v 502 -t -p 8581 --browser chrome --with faildump,vnc:5900
 EOF
 }
 
@@ -502,6 +508,7 @@ usage_moosh() {
     cat <<'EOF'
 Usage: moodle moosh <name> -- <args...>
 
+Full command list: moodle ref moosh
 Run moosh inside a dev instance.
 EOF
 }
@@ -578,6 +585,18 @@ usage_selfupdate() {
 Usage: moodle selfupdate
 
 Pull the latest script changes and re-run init.
+EOF
+}
+
+usage_availablehost() {
+    cat <<'EOF'
+Usage: moodle availablehost
+
+Return the first available hostname from the predefined hosts list that is not
+in use by any active instance.
+
+Reads from predefined-moodle-host.hst and cross-references with active Docker
+containers to find an available moodle-{name}.test hostname.
 EOF
 }
 
@@ -843,7 +862,7 @@ cmd_exec() {
     read_config "$NAME"
     [ "${1:-}" = "--" ] && shift
     [ $# -ge 1 ] || die "Specify a command. See: moodle exec -h"
-    compose_instance exec webserver "$@"
+    compose_instance exec -T webserver "$@"
 }
 
 cmd_moosh() {
@@ -857,7 +876,15 @@ cmd_moosh() {
     require_dev_instance
     [ "${1:-}" = "--" ] && shift
     [ $# -ge 1 ] || die "Specify a moosh command. See: moodle moosh -h"
-    compose_dev exec webserver moosh "$@"
+
+    local WWWROOT
+    if has_public "$CFG_VERSION"; then
+         WWWROOT="/var/www/html/public/"
+    else
+         WWWROOT="/var/www/html/"
+    fi
+
+    compose_dev exec -T -w "$WWWROOT" webserver moosh "$@"
 }
 
 cmd_sync() {
@@ -1020,6 +1047,40 @@ cmd_selfupdate() {
     (cd "$ROOT" && git pull)
     cmd_init
     echo "Project update completed!"
+}
+
+cmd_availablehost() {
+    local hostfile="$ROOT/predefined-moodle-host.hst"
+
+    [ -f "$hostfile" ] || die "Host file not found: $hostfile"
+
+    # Get list of active instance names from Docker
+    local active_names
+    active_names=$(docker ps --filter 'label=com.docker.compose.project' --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | grep '^moodle-' | sed 's/^moodle-//' | sort -u)
+
+    # Read host file and find first available host
+    local host hostname
+    while IFS= read -r host; do
+        # Extract hostname (format: 127.0.0.1 moodle-{name}.test)
+        hostname=$(echo "$host" | awk '{print $2}')
+        [ -n "$hostname" ] || continue
+
+        # Extract instance name from hostname (moodle-{name}.test -> {name})
+        local name
+        name=$(echo "$hostname" | sed -E 's/^moodle-([^.]+)\.test$/\1/')
+        [ "$name" = "$hostname" ] && continue  # Didn't match pattern, skip
+
+        # Check if this name is in use
+        if echo "$active_names" | grep -qxF "$name"; then
+            continue  # In use, skip
+        fi
+
+        # Found an available host
+        echo "$hostname"
+        return 0
+    done < "$hostfile"
+
+    die "No available hosts found in $hostfile"
 }
 
 cmd_ref() {

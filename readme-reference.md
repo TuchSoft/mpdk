@@ -108,6 +108,11 @@ Examples:
 | 500 | 8.4 | 14 |
 | 502 | 8.4 | 16 |
 
+## Choosing a name
+When creating new instances autonomusly, you will encounter a problem due the dynamic generates hostname, which must be added to the hosts file and require sudo (or gasmask).
+To avoid this yuo can select 1 of the already available random names (if the project already has one use that, this apply only to fresh instances).
+You can get a available random name by using `moodle availablehost`
+
 ## Workflow Examples
 
 ### Create dev instance
@@ -123,6 +128,11 @@ moodle up mydev -v 502 -p 8080 -P ~/code/local_mine:local/mine
 ### Create testing instance
 ```bash
 moodle up mytest -v 502 -t -p 8580 --db mariadb --browser chrome --with faildump
+```
+
+### Create testing instance with VNC (watch behat tests)
+```bash
+moodle up mytest -v 502 -t -p 8581 --browser chrome --with faildump,vnc:5900
 ```
 
 ### Run tests

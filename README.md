@@ -33,11 +33,13 @@ moodle-plugin-ci).
 
 ```bash
 moodle init                                      # first-time setup: submodules, zip/, versions/, instances/
+moodle availablehost                             # show first available hostname from predefined list
 
 moodle up main -v 502 -p 8080                    # plain dev instance
 moodle up feat -v 502 -p 8081 -P ~/Progetti/local_x:local/x   # dev + live plugin bind
 moodle up ci -v 502 -t -p 8580                   # testing instance
 moodle up ci2 -v 502 -t -p 8581 --db mariadb --browser chrome --with faildump
+moodle up ci3 -v 502 -t -p 8582 --with faildump,vnc  # watch behat tests via VNC
 
 moodle ls                                        # list all instances
 moodle down main                                 # stop (state kept)
@@ -67,6 +69,9 @@ Run `moodle help` for the full command list, or `moodle <command> -h` for a comm
 - Testing DB/browser/extra-services overlays (`--db`, `--browser`, `--with`) are wired purely
   through `moodle-docker-compose`'s own env-var switches - see
   `moodle-docker/bin/moodle-docker-compose` for the full list this maps to.
+- **VNC access** for watching behat tests in real-time: use `--with vnc` (default port 5900) or
+  `--with vnc:5901` to specify a custom port. With a VNC client (e.g. RealVNC Viewer), connect
+  to `127.0.0.1:5900` (password: `secret`) to see the browser executing tests.
 - `--bind` (testing only) restores the old whole-tree bind mount directly against
   `versions/<version>/` instead of copy-seeding - an escape hatch, not the default; it pollutes
   the pristine tree, so `-P`/`sync` are disabled with it.

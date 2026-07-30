@@ -5,6 +5,20 @@ What it is: A CLI (command-line interface) management tool designed for Moodle a
 
 **This document list the raw moosh command, use it trough the provided utils `moodle moosh <name> -- <args...>`**
 
+This version is a compressed version of running `moosh` without arguments.
+Moosh support the `--help` flasg (Es. `moosh mymoodle -- activity-add --help`)
+
+## Global options
+-v, --verbose: Be verbose.
+-p, --moodle-path=: Moodle directory. | NEVER USE, ALREADY HANDLED
+-u, --user=: Moodle user (default: ADMIN).
+-n, --no-user-check: Don't check if Moodle data is owned by the script runner.
+-l, --no-login: Do not log in as admin user.
+-o, --options: Override $CFG settings in config.php (use null to set to null, unset to unset; can be used multiple times). Example: -o dataroot=/var/moodledata -o session_handler_class=unset -o reverseproxy=null
+-t, --performance: Show performance info and timings.
+-h, --help: Show global help.
+--list-commands: Show all commands.
+
 # Moosh Command List
 
 ## **1\. Activities & Modules**
