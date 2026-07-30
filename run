@@ -27,7 +27,7 @@ MOODLE_DOCKER_DIR="$ROOT/moodle-docker"
 
 profile_405() { PHP=8.3; PG=13; NODE_VERSION=18; }   # Moodle 4.5       -> PHP 8.1-8.3
 profile_500() { PHP=8.4; PG=14; NODE_VERSION=20; }   # Moodle 5.0       -> PHP 8.1-8.4
-profile_502() { PHP=8.4; PG=16; NODE_VERSION=20; }   # Moodle 5.0.2/5.2 -> PHP 8.2-8.4
+profile_502() { PHP=8.4; PG=16; NODE_VERSION=22; }   # Moodle 5.0.2/5.2 -> PHP 8.2-8.4
 
 load_profile() {
     local version="$1"
@@ -233,6 +233,7 @@ compose_dev() {
 # switches - see moodle-docker/bin/moodle-docker-compose.
 testing_compose_env() {
     load_profile "$CFG_VERSION"
+    export MOODLE_VERSION="$CFG_VERSION"
     export COMPOSE_PROJECT_NAME="moodle-${CFG_NAME}"
     export MOODLE_DOCKER_DB="${CFG_DB:-pgsql}"
     export MOODLE_DOCKER_PHP_VERSION="$PHP"
@@ -982,15 +983,15 @@ cmd_check() {
     read_config "$1"
     local PLUGIN
     PLUGIN="$(get_plugin_path "$2")"
-    compose_instance exec webserver moodle-plugin-ci validate -n "$PLUGIN"
-    compose_instance exec webserver moodle-plugin-ci mustache -n "$PLUGIN"
-    compose_instance exec webserver moodle-plugin-ci savepoints -n "$PLUGIN"
-    compose_instance exec webserver moodle-plugin-ci phplint -n "$PLUGIN"
-    compose_instance exec webserver moodle-plugin-ci phpmd -n "$PLUGIN"
-    compose_instance exec webserver moodle-plugin-ci phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex="TODO:" "$PLUGIN"
-    compose_instance exec webserver moodle-plugin-ci phpdoc -n "$PLUGIN"
-    compose_instance exec webserver moodle-plugin-ci grunt -n -t gherkinlint "$PLUGIN"
-    compose_instance exec webserver moodle-plugin-ci grunt -n -t stylelint "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci validate -n "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci mustache -n "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci savepoints -n "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci phplint -n "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci phpmd -n "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex="TODO:" "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci phpdoc -n "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci grunt -n -t gherkinlint "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci grunt -n -t stylelint "$PLUGIN"
 }
 
 cmd_test() {
@@ -1005,8 +1006,8 @@ cmd_test() {
     local plugin_arg PLUGIN
     for plugin_arg in "$@"; do
         PLUGIN="$(get_plugin_path "$plugin_arg")"
-        compose_testing exec webserver moodle-plugin-ci phpunit -n "$PLUGIN"
-        compose_testing exec webserver moodle-plugin-ci behat -n "$PLUGIN"
+        compose_testing exec -T webserver moodle-plugin-ci phpunit -n "$PLUGIN"
+        compose_testing exec -T webserver moodle-plugin-ci behat -n "$PLUGIN"
     done
 }
 
@@ -1024,7 +1025,7 @@ cmd_js() {
     if [ "$CFG_MODE" = "dev" ]; then
         compose_instance exec -T -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" amd yui
     else
-        compose_instance exec webserver moodle-plugin-ci grunt -n -t amd -t yui -m /var/www/html "$@" "$PLUGIN"
+        compose_instance exec -T webserver moodle-plugin-ci grunt -n -t amd -t yui -m /var/www/html "$@" "$PLUGIN"
     fi
 }
 
@@ -1036,7 +1037,7 @@ cmd_fix() {
     read_config "$1"
     local PLUGIN
     PLUGIN="$(get_plugin_path "$2")"
-    compose_instance exec webserver moodle-plugin-ci phpcbf -s /var/www/moodle-cs.xml -n "$PLUGIN"
+    compose_instance exec -T webserver moodle-plugin-ci phpcbf -s /var/www/moodle-cs.xml -n "$PLUGIN"
 }
 
 cmd_ci() {
@@ -1049,7 +1050,7 @@ cmd_ci() {
     read_config "$NAME"
     [ "${1:-}" = "--" ] && shift
     [ $# -ge 1 ] || die "Specify a moodle-plugin-ci command. See: moodle ci -h"
-    compose_instance exec webserver moodle-plugin-ci "$@"
+    compose_instance exec -T webserver moodle-plugin-ci "$@"
 }
 
 cmd_style() {
@@ -1066,7 +1067,7 @@ cmd_style() {
     if [ "$CFG_MODE" = "dev" ]; then
         compose_instance exec -T -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" css
     else
-        compose_instance exec webserver moodle-plugin-ci grunt -n -t css -m /var/www/html "$@" "$PLUGIN"
+        compose_instance exec -T webserver moodle-plugin-ci grunt -n -t css -m /var/www/html "$@" "$PLUGIN"
     fi
 }
 
