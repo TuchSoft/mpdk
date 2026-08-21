@@ -1,0 +1,34 @@
+# Git / metadata
+.git
+.gitmodules
+.gitignore
+
+# macOS
+.DS_Store
+
+# Project docs/plans (not used in image build)
+*.md
+.complex_plans/
+.playwright-mcp/
+Archivio.zip
+
+# Runtime/instance data (large, not part of image)
+instances/
+versions/
+sites/
+
+# Submodules not used during image build
+moodle-docker/
+
+# Build/host helpers not copied into images
+run
+local.yml
+predefined-moodle-host.hst
+moodle-cs.xml
+
+# Unused zip backups
+zip/*-backup.zip
+
+# IDE
+.idea
+.vscode
