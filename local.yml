@@ -10,5 +10,3 @@ services:
         BASE_IMAGE: tuchsoft/moodle-base:${BASE_TAG}
     environment:
       PHP_IDE_CONFIG: "serverName=${COMPOSE_PROJECT_NAME}"
-    volumes:
-      - /var/www/html/node_modules

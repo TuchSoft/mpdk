@@ -29,25 +29,29 @@ Or visit: https://moosh-online.com/
 | `moodle down <name>` | Stop instance |
 | `moodle destroy <name>` | Stop + delete everything |
 | `moodle ls` | List all instances |
+| `moodle ls --json` | List all instances as JSON |
 
 ### Working with instances
 
 | Command | Description |
 |---------|-------------|
-| `moodle exec <name> -- <cmd>` | Run command in webserver container |
+| `moodle exec <name> [--root] -- <cmd>` | Run command in webserver container (as www-data, or root with --root) |
 | `moodle moosh <name> -- <args>` | Run moosh (dev only) |
 | `moodle sync <name> [-P local:target]` | Push plugin to testing instance |
 | `moodle xdebug <name>` | Enable xdebug (dev only) |
 
-### CI/Testing (testing instances only)
+### Code/frontend checks (both dev and testing)
 
 | Command | Description |
 |---------|-------------|
-| `moodle check <name> <plugin>` | Static checks (phpcs, phpmd, etc) |
-| `moodle test <name> <plugin>...` | Run phpunit + behat |
-| `moodle js <name> <plugin>` | Build JS with grunt |
-| `moodle fix <name> <plugin>` | Auto-fix with phpcbf |
+| `moodle checklist <name> <plugin> [--] [args]` | Run moodle-checklist quality tool |
+| `moodle check <name> <plugin> [--force]` | **Deprecated** — old static checks (use checklist) |
+| `moodle test <name> <plugin>...` | Run phpunit + behat (testing only) |
+| `moodle js <name> <plugin> [--force]` | Build JS with grunt (amd/yui) |
+| `moodle style <name> <plugin>` | Build CSS with grunt |
+| `moodle fix <name> <plugin> [--] [args]` | Auto-fix with moodle-checklist |
 | `moodle ci <name> -- <args>` | Raw moodle-plugin-ci passthrough |
+| `moodle grunt <name> -- <args>` | Generic grunt passthrough |
 
 ### Meta
 
@@ -55,7 +59,8 @@ Or visit: https://moosh-online.com/
 |---------|-------------|
 | `moodle init` | First-time setup |
 | `moodle selfupdate` | Update script |
-| `moodle help [cmd]` | Help |
+| `moodle --help` / `moodle <command> -h` | Show help |
+| `moodle ref <topic>` | Show LLM reference docs (e.g., readme, moosh) |
 
 ## Instance Types
 

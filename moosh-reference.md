@@ -5,6 +5,8 @@ What it is: A CLI (command-line interface) management tool designed for Moodle a
 
 **This document list the raw moosh command, use it trough the provided utils `moodle moosh <name> -- <args...>`**
 
+> **Note:** Moodle 5.2+ uses **moosh2**. The `moodle moosh` command switches the underlying binary automatically; the command syntax below stays the same.
+
 This version is a compressed version of running `moosh` without arguments.
 Moosh support the `--help` flasg (Es. `moosh mymoodle -- activity-add --help`)
 

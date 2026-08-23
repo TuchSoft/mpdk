@@ -46,9 +46,57 @@ has_public() {
     [ -d "$VERSIONS_DIR/$1/public" ]
 }
 
+container_docroot() {
+    if has_public "$CFG_VERSION"; then
+        echo "/var/www/html/public"
+    else
+        echo "/var/www/html"
+    fi
+}
 
-# --- Shared helpers ---
+# Real Moodle config.php path inside the container. For versions with a public/
+# docroot the loader lives under public/, but the actual config is always here.
+CONTAINER_MOODLE_CONFIG="/var/www/html/config.php"
 
+# Host-side path where a persistent copy of config.php is kept for an instance.
+instance_config_file() {
+    echo "$(state_dir "$1")/config.php"
+}
+
+# Copy the container's config.php to the instance state dir so it survives
+# container recreation (e.g. --rebuild). Best-effort: does not fail if the
+# container is not running.
+save_instance_config() {
+    local name="$1" file
+    file="$(instance_config_file "$name")"
+    compose_dev cp "webserver:$CONTAINER_MOODLE_CONFIG" "$file" 2>/dev/null || return 0
+    echo "Saved Moodle config for '$name'."
+}
+
+# Restore a previously saved config.php into a running container.
+restore_instance_config() {
+    local name="$1" file
+    file="$(instance_config_file "$name")"
+    [ -f "$file" ] || return 0
+    compose_dev cp "$file" "webserver:$CONTAINER_MOODLE_CONFIG"
+    compose_dev exec -T -u root webserver chown www-data:www-data "$CONTAINER_MOODLE_CONFIG"
+    compose_dev exec -T -u root webserver chmod 644 "$CONTAINER_MOODLE_CONFIG"
+    echo "Restored Moodle config for '$name'."
+}
+
+# Push the project-root moodle-cs.xml ruleset into a running container so
+# `moodle check/fix` can use it without requiring a container restart.
+# Best-effort: does not fail if the container is not running.
+push_moodle_cs_xml() {
+    local host_file="$ROOT/moodle-cs.xml"
+    local container_path="/var/www/moodle-cs.xml"
+    [ -f "$host_file" ] || return 0
+    compose_instance cp "$host_file" "webserver:$container_path" 2>/dev/null || return 0
+    compose_instance exec -T -u root webserver chown www-data:www-data "$container_path" 2>/dev/null || true
+    compose_instance exec -T -u root webserver chmod 644 "$container_path" 2>/dev/null || true
+}
+
+# Container-absolute path for a plugin, honoring the version's public/ docroot.
 die() {
     echo "Error: $*" >&2
     exit 1
@@ -56,6 +104,29 @@ die() {
 
 command_exists() {
     command -v "$1" &>/dev/null
+}
+
+ensure_moodle_zip() {
+    local version="$1"
+    local zip_name="moodle-latest-${version}.zip"
+    local zip_path="$ZIP_DIR/$zip_name"
+
+    if [ -f "$zip_path" ]; then
+        return 0
+    fi
+
+    local major="${version:0:1}"
+    local minor="${version:1}"
+    local stable="stable${major}${minor}"
+    local url="https://download.moodle.org/download.php/direct/${stable}/${zip_name}"
+
+    echo "Downloading Moodle ${version}..."
+    mkdir -p "$ZIP_DIR"
+    curl -fSL --progress-bar -o "$zip_path" "$url" || {
+        rm -f "$zip_path"
+        die "Failed to download Moodle ${version} from $url"
+    }
+    echo "Downloaded $zip_path"
 }
 
 is_port_in_use() {
@@ -95,6 +166,7 @@ ensure_host() {
     echo ""
     echo "Error: Host '$HOST' added to Gas Mask but not yet in /etc/hosts."
     echo "Please sync or start Gas Mask to apply the change."
+    echo "If you are an AI agent, try \`moodle availablehost\` to get an already confgured host insted. Do not fight gas mask. If you really need a specific host you must wait for the user!"
     echo ""
     exit 1
 }
@@ -111,15 +183,34 @@ instance_exists() {
     [ -f "$(state_dir "$1")/config.env" ]
 }
 
-# Validates and normalizes a "localpath:targetpath" plugin spec.
-# Prints "abspath:targetpath" on success; prints an error and returns 1
-# on failure (never calls die - this runs inside command substitution).
+# Validates and normalizes a plugin spec.
+# Local spec: "localpath:targetpath" -> prints "abspath:targetpath".
+# Git spec:  "git+<url>@<ref>:<targetpath>" -> prints the spec unchanged.
+# Prints an error and returns 1 on failure (never calls die - this runs
+# inside command substitution).
 parse_plugin_spec() {
     local pair="$1"
+
+    if is_git_plugin_spec "$pair"; then
+        local rest="${pair#git+}"
+        local url_and_ref="${rest%:*}"
+        local target="${rest##*:}"
+        local url="${url_and_ref%@*}"
+        local ref="${url_and_ref##*@}"
+        if [ -z "$url" ] || [ -z "$ref" ] || [ -z "$target" ] ||
+           [ "$url" = "$url_and_ref" ] ||
+           [ "$url_and_ref" = "$rest" ] || [ "$target" = "$rest" ]; then
+            echo "Error: invalid git plugin spec: $pair (expected git+<url>@<ref>:<targetpath>)" >&2
+            return 1
+        fi
+        echo "$pair"
+        return 0
+    fi
+
     local local_path="${pair%%:*}"
     local target_path="${pair#*:}"
     if [ -z "$local_path" ] || [ -z "$target_path" ] || [ "$local_path" = "$pair" ]; then
-        echo "Error: invalid plugin spec: $pair (expected localpath:targetpath)" >&2
+        echo "Error: invalid plugin spec: $pair (expected localpath:targetpath or git+<url>@<ref>:<targetpath>)" >&2
         return 1
     fi
     local abs_path
@@ -131,23 +222,116 @@ parse_plugin_spec() {
     echo "$abs_path:$target_path"
 }
 
+# Returns true (0) if the spec is a git plugin spec.
+is_git_plugin_spec() {
+    [[ "$1" == git+* ]]
+}
+
+# Extract the URL from a git plugin spec "git+<url>@<ref>:<target>".
+git_spec_url() {
+    local spec="$1" rest url_and_ref
+    rest="${spec#git+}"
+    url_and_ref="${rest%:*}"
+    echo "${url_and_ref%@*}"
+}
+
+# Extract the ref (tag or commit) from a git plugin spec.
+git_spec_ref() {
+    local spec="$1" rest url_and_ref
+    rest="${spec#git+}"
+    url_and_ref="${rest%:*}"
+    echo "${url_and_ref##*@}"
+}
+
+# Extract the target path from a git plugin spec.
+git_spec_target() {
+    local spec="$1"
+    echo "${spec##*:}"
+}
+
+# Returns the host-side cache directory for a git plugin target.
+plugin_cache_dir() {
+    local name="$1" target="$2"
+    echo "$(state_dir "$name")/.plugin-cache/${target//\//-}"
+}
+
+# Fetches a single tag or full commit SHA from a git URL into <dir>.
+# Uses a shallow single-ref fetch on the host, so private repos use the
+# user's normal git/SSH credentials. Branches are intentionally rejected.
+git_checkout_ref() {
+    local url="$1" ref="$2" dir="$3"
+    echo "Fetching $ref from $url ..." >&2
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        (cd "$dir" && \
+            git init -q && \
+            git remote add origin "$url" && \
+            git fetch -q --depth 1 origin "$ref" && \
+            git -c advice.detachedHead=false checkout -q FETCH_HEAD && \
+            git submodule update -q --init --recursive --depth 1) || return 1
+    else
+        (cd "$dir" && \
+            git init -q && \
+            git remote add origin "$url" && \
+            git fetch -q --depth 1 origin tag "$ref" && \
+            git -c advice.detachedHead=false checkout -q FETCH_HEAD && \
+            git submodule update -q --init --recursive --depth 1) || {
+            echo "Error: '$ref' is not a tag or full commit SHA. Branches are not supported." >&2
+            return 1
+        }
+        if ! git -C "$dir" describe --tags --exact-match HEAD >/dev/null 2>&1; then
+            echo "Error: '$ref' resolved to an unexpected ref. Only tags or full commit SHAs are supported." >&2
+            return 1
+        fi
+    fi
+}
+
+# Resolves a plugin spec to a host-local "abspath:targetpath" spec.
+# For git specs, ensures the per-instance cache is at the requested ref.
+# Prints the resolved spec on success; errors to stderr and returns 1 on failure.
+resolve_plugin_spec() {
+    local name="$1" spec="$2"
+    if ! is_git_plugin_spec "$spec"; then
+        echo "$spec"
+        return 0
+    fi
+    local url ref target cache_dir current_ref
+    url="$(git_spec_url "$spec")"
+    ref="$(git_spec_ref "$spec")"
+    target="$(git_spec_target "$spec")"
+    cache_dir="$(plugin_cache_dir "$name" "$target")"
+    current_ref=""
+    [ -f "$cache_dir/.moodle-plugin-ref" ] && current_ref=$(cat "$cache_dir/.moodle-plugin-ref")
+    if [ "$current_ref" != "$ref" ] || [ ! -d "$cache_dir/.git" ]; then
+        rm -rf "$cache_dir"
+        git_checkout_ref "$url" "$ref" "$cache_dir" || {
+            echo "Error: failed to resolve git plugin $url @ $ref" >&2
+            return 1
+        }
+        echo "$ref" > "$cache_dir/.moodle-plugin-ref"
+    fi
+    echo "$cache_dir:$target"
+}
+
 # Container-absolute path for a plugin, honoring the version's public/ docroot.
 # Requires CFG_VERSION to be set (i.e. call after read_config).
 get_plugin_path() {
     local raw="$1"
     local clean="${raw#public/}"
-    if has_public "$CFG_VERSION"; then
-        echo "/var/www/html/public/$clean"
-    else
-        echo "/var/www/html/$clean"
-    fi
+    echo "$(container_docroot)/$clean"
 }
 
-# Plugin path relative to Moodle root, stripping any leading public/.
-# Used for grunt commands in dev mode.
+# Plugin path relative to the repo root, including a leading public/ prefix
+# when the version uses a public docroot. Used for grunt commands in dev mode.
 get_plugin_root() {
     local raw="$1"
-    echo "${raw#public/}"
+    local clean="${raw#public/}"
+    if has_public "$CFG_VERSION"; then
+        echo "public/$clean"
+    else
+        echo "$clean"
+    fi
 }
 
 
@@ -228,6 +412,9 @@ compose_dev() {
 
 
 
+
+
+
 # Sets up env vars for the testing (moodle-docker) world. All overlay wiring
 # (--db/--browser/--with) goes through moodle-docker-compose's own env-var
 # switches - see moodle-docker/bin/moodle-docker-compose.
@@ -285,7 +472,7 @@ compose_testing() {
     testing_compose_env
     # moodle-docker-compose prints "Including local options..." to stdout;
     # suppress that wrapper noise so command output is clean.
-    "$MOODLE_DOCKER_DIR/bin/moodle-docker-compose" "$@" 2>/dev/null | grep -v '^Including local options from'
+    "$MOODLE_DOCKER_DIR/bin/moodle-docker-compose" "$@" | grep -v '^Including local options from'
 }
 
 # Dispatches to compose_dev/compose_testing based on the instance's stored
@@ -313,7 +500,7 @@ wait_for_db_dev() {
     echo "Waiting for the database container to come up..."
     local svc tries=0
     svc="$(db_service_name)"
-    until compose_dev exec -T "$svc" true >/dev/null 2>&1; do
+    until compose_dev exec -T -u www-data "$svc" true >/dev/null 2>&1; do
         tries=$((tries + 1))
         [ "$tries" -gt 60 ] && die "Database container did not come up in time."
         sleep 2
@@ -331,10 +518,10 @@ db_check_ready() {
     local svc
     svc="$(db_service_name)"
     case "${CFG_DB:-pgsql}" in
-    pgsql) compose_dev exec -T "$svc" pg_isready -h 127.0.0.1 -U moodle >/dev/null 2>&1 ;;
-    mysql | mariadb) compose_dev exec -T "$svc" mysqladmin ping -h 127.0.0.1 --silent >/dev/null 2>&1 ;;
-    mssql) compose_dev exec -T "$svc" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "Moodle#2024" -Q "SELECT 1" >/dev/null 2>&1 ;;
-    oracle) compose_dev exec -T "$svc" healthcheck.sh >/dev/null 2>&1 ;;
+    pgsql) compose_dev exec -T -u www-data "$svc" pg_isready -h 127.0.0.1 -U moodle >/dev/null 2>&1 ;;
+    mysql | mariadb) compose_dev exec -T -u www-data "$svc" mysqladmin ping -h 127.0.0.1 --silent >/dev/null 2>&1 ;;
+    mssql) compose_dev exec -T -u www-data "$svc" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "Moodle#2024" -Q "SELECT 1" >/dev/null 2>&1 ;;
+    oracle) compose_dev exec -T -u www-data "$svc" healthcheck.sh >/dev/null 2>&1 ;;
     *) die "Unknown DB flavour: $CFG_DB" ;;
     esac
 }
@@ -343,10 +530,10 @@ is_db_ready_dev() {
     local svc
     svc="$(db_service_name)"
     case "${CFG_DB:-pgsql}" in
-    pgsql) compose_dev exec -T "$svc" psql -U moodle -d moodle -c "SELECT 1 FROM mdl_course LIMIT 1" >/dev/null 2>&1 ;;
-    mysql | mariadb) compose_dev exec -T "$svc" mysql -umoodle -pmoodle moodle -e "SELECT 1 FROM mdl_course LIMIT 1" >/dev/null 2>&1 ;;
-    mssql) compose_dev exec -T "$svc" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "Moodle#2024" -d moodle -Q "SELECT 1 FROM mdl_course" >/dev/null 2>&1 ;;
-    oracle) compose_dev exec -T "$svc" bash -c "echo 'SELECT 1 FROM mdl_course WHERE ROWNUM=1;' | sqlplus -s moodle/moodle@//localhost/FREEPDB1" >/dev/null 2>&1 ;;
+    pgsql) compose_dev exec -T -u www-data "$svc" psql -U moodle -d moodle -c "SELECT 1 FROM mdl_course LIMIT 1" >/dev/null 2>&1 ;;
+    mysql | mariadb) compose_dev exec -T -u www-data "$svc" mysql -umoodle -pmoodle moodle -e "SELECT 1 FROM mdl_course LIMIT 1" >/dev/null 2>&1 ;;
+    mssql) compose_dev exec -T -u www-data "$svc" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "Moodle#2024" -d moodle -Q "SELECT 1 FROM mdl_course" >/dev/null 2>&1 ;;
+    oracle) compose_dev exec -T -u www-data "$svc" bash -c "echo 'SELECT 1 FROM mdl_course WHERE ROWNUM=1;' | sqlplus -s moodle/moodle@//localhost/FREEPDB1" >/dev/null 2>&1 ;;
     *) return 1 ;;
     esac
 }
@@ -362,7 +549,7 @@ install_moodle_dev() {
     oracle) dbtype=oci8 dbhost=database-oracle dbname=FREEPDB1 dbuser=moodle dbpass=moodle dbport=1521 ;;
     *) die "Unknown DB flavour: $CFG_DB" ;;
     esac
-    compose_dev exec -T webserver php admin/cli/install.php \
+    compose_dev exec -T -u www-data webserver php admin/cli/install.php \
         --non-interactive \
         --agree-license \
         --wwwroot="$www" \
@@ -403,7 +590,7 @@ generate_dev_override() {
         for p in "${plugins[@]}"; do
             lp="${p%%:*}"
             tp="${p#*:}"
-            echo "      - \"$lp:/var/www/html/$tp\""
+            echo "      - \"$lp:$(get_plugin_path "$tp")\""
         done
         echo "    labels:"
         echo "      com.tuchsoft.plugins: \"$(printf '%s,' "${plugins[@]}" | sed 's/,$//')\""
@@ -420,9 +607,23 @@ sync_one_plugin() {
     cid="$(compose_testing ps -q webserver)"
     [ -n "$cid" ] || die "Container not running for instance '$CFG_NAME'. Run 'moodle up $CFG_NAME' first."
     echo "Syncing $lp -> $container_path"
-    compose_testing exec -T webserver rm -rf "$container_path"
-    compose_testing exec -T webserver mkdir -p "$(dirname "$container_path")"
-    docker cp "$lp/." "$cid:$container_path"
+
+    # Build a zip of the plugin tree on the host (excluding .git metadata),
+    # push the single zip into the container, and unzip it. This avoids
+    # docker cp's problems with .git permissions and tar's macOS xattr noise.
+    local tmpzip
+    tmpzip="$(mktemp /tmp/moodle-sync-XXXXXX.zip)"
+    rm -f "$tmpzip"
+    (cd "$lp" && zip -q -r "$tmpzip" . -x "*.git*" ".moodle-plugin-ref")
+
+    compose_testing exec -T -u www-data webserver rm -rf "$container_path"
+    compose_testing exec -T -u www-data webserver mkdir -p "$container_path"
+    docker cp "$tmpzip" "$cid:/tmp/moodle-sync-plugin.zip"
+    compose_testing exec -T -u root webserver unzip -q -o /tmp/moodle-sync-plugin.zip -d "$container_path"
+    compose_testing exec -T -u root webserver rm -f /tmp/moodle-sync-plugin.zip
+    compose_testing exec -T -u root webserver chown -R www-data:www-data "$container_path"
+
+    rm -f "$tmpzip"
 }
 
 
@@ -436,22 +637,23 @@ Lifecycle
   up <name> -v <version> -p <port> [options]   create, or start/restart an existing instance
   down <name>                                   stop it
   destroy <name>                                down + delete volumes and instance state
-  ls                                             list all instances
+  ls [--json]                                    list all instances (table or JSON)
 
 Working with an instance
-  exec <name> -- <cmd...>
+  exec <name> [--root] -- <cmd...>
   moosh <name> -- <args...>
-  sync <name> [-P local:target...]   (testing only)
+  sync <name> [-P local:target|git+<url>@<ref>:target...]   (testing only)
   xdebug <name>                      (dev only)
 
 Code/frontend checks (both dev and testing)
-  check <name> <plugin>
-  test  <name> <plugin>...
-  js    <name> <plugin> [--force]
-  style <name> <plugin>
-  fix   <name> <plugin>
-  ci    <name> -- <args...>
-  grunt <name> -- <args...>
+  check     <name> <plugin> [--force]
+  checklist <name> <plugin> [--] [args...]
+  test      <name> <plugin>...
+  js        <name> <plugin> [--force]
+  style     <name> <plugin>
+  fix       <name> <plugin>
+  ci        <name> -- <args...>
+  grunt     <name> -- <args...>
 
 Meta
   init | selfupdate | availablehost
@@ -473,11 +675,14 @@ Create a new instance, or start/restart an existing one.
 Options:
   -v, --version <v>              Moodle version (405|500|502); required on first create
   -p, --port <n>                 Host port; required on first create
-  -P, --plugin <local:target>    Bind/copy a plugin (repeatable)
-                                    dev: live bind mount
+  -P, --plugin <local:target|git+<url>@<ref>:target>
+                                 Bind/copy a plugin (repeatable)
+                                    dev: live bind mount (local paths only)
                                     testing: one-shot copy at up (see: moodle sync)
+                                       git refs must be tags or full commit SHAs; branches are not supported
   -t, --testing                  Create a testing instance (moodle-docker) instead of dev (phpmoodle)
       --fresh                    Recreate from zero (drops containers, volumes, instance state)
+      --rebuild                  Rebuild the image and restart an existing instance
       --db <flavour>             pgsql (default) | mysql | mariadb | mssql | oracle
       --with <x,y,...>           testing only: extras,bbb,matrix,mlbackend,faildump,app:<version>,vnc[:port]
       --browser <b>              testing only: firefox (default) | chrome
@@ -489,6 +694,7 @@ Examples:
   moodle up feat -v 502 -p 8081 -P ~/Progetti/local_x:local/x
   moodle up ci -v 502 -t -p 8580 --db mariadb --browser chrome --with faildump
   moodle up ci -v 502 -t -p 8581 --browser chrome --with faildump,vnc:5900
+  moodle up ci-git -v 502 -t -p 8582 -P git+https://github.com/user/moodle-local_x.git@v1.0.0:local/x
 EOF
 }
 
@@ -511,17 +717,21 @@ EOF
 
 usage_ls() {
     cat <<'EOF'
-Usage: moodle ls
+Usage: moodle ls [--json]
 
 List all instances: name, version, mode, port, status, plugins.
+With --json, output a JSON array of objects instead of the table.
 EOF
 }
 
 usage_exec() {
     cat <<'EOF'
-Usage: moodle exec <name> -- <cmd...>
+Usage: moodle exec <name> [--root] -- <cmd...>
 
 Run a command inside the instance's webserver container.
+
+Options:
+  --root    Run the command as root instead of www-data.
 EOF
 }
 
@@ -536,9 +746,12 @@ EOF
 
 usage_sync() {
     cat <<'EOF'
-Usage: moodle sync <name> [-P local:target ...]
+Usage: moodle sync <name> [-P local:target|git+<url>@<ref>:target ...]
 
 Push plugin(s) into a running testing instance via docker cp.
+Git plugins are cloned/fetched on the host (using your normal git/SSH
+credentials) and then copied into the container.
+Refs must be tags or full commit SHAs; branches are not supported.
 With no -P given, re-syncs the plugin list already stored on the instance
 (set via 'up -P ...').
 EOF
@@ -554,10 +767,24 @@ EOF
 
 usage_check() {
     cat <<'EOF'
-Usage: moodle check <name> <plugin>
+Usage: moodle check <name> <plugin> [--force]
 
-Run static checks (phpcs/phpmd/mustache/phplint/...) against a plugin in a
-dev or testing instance.
+DEPRECATED: Use 'moodle checklist' instead. This command is kept for
+backward compatibility but will be removed in a future version.
+Runs static checks (phpcs/phpmd/mustache/phplint/...) against a plugin.
+
+Options:
+      --force                  Run the deprecated checks anyway
+EOF
+}
+
+usage_checklist() {
+    cat <<'EOF'
+Usage: moodle checklist <name> <plugin> [--] [args...]
+
+Run the moodle-checklist quality tool against a plugin in a dev or testing
+instance. Extra arguments are forwarded to moodle-checklist before the
+plugin argument (moodle-checklist check [options] <plugin>).
 EOF
 }
 
@@ -579,9 +806,11 @@ EOF
 
 usage_fix() {
     cat <<'EOF'
-Usage: moodle fix <name> <plugin>
+Usage: moodle fix <name> <plugin> [--] [args...]
 
-Run phpcbf auto-fix for a plugin in a dev or testing instance.
+Run moodle-checklist auto-fix for a plugin in a dev or testing instance.
+Extra arguments are forwarded to moodle-checklist before the plugin argument
+(moodle-checklist fix [options] <plugin>).
 EOF
 }
 
@@ -650,7 +879,7 @@ cmd_up() {
     shift
     [ -n "$NAME" ] || die "Instance name is required. See: moodle up -h"
 
-    local VERSION="" PORT="" TESTING=0 FRESH=0 DB="" WITH="" BROWSER="" BIND=0
+    local VERSION="" PORT="" TESTING=0 FRESH=0 REBUILD=0 DB="" WITH="" BROWSER="" BIND=0
     local PLUGINS=()
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -674,6 +903,10 @@ cmd_up() {
             ;;
         --fresh)
             FRESH=1
+            shift
+            ;;
+        --rebuild)
+            REBUILD=1
             shift
             ;;
         --db)
@@ -761,27 +994,73 @@ cmd_up() {
     read_config "$NAME"
 
     if [ "$MODE" = "testing" ]; then
-        up_testing "$EXISTING" "${PLUGINS[@]}"
+        up_testing "$EXISTING" "$REBUILD" "${PLUGINS[@]}"
     else
-        up_dev "$EXISTING" "${PLUGINS[@]}"
+        up_dev "$EXISTING" "$REBUILD" "${PLUGINS[@]}"
     fi
 }
 
 up_dev() {
-    local existing="$1"
-    shift
+    local existing="$1" rebuild="$2"
+    shift 2
+
+    # Dev instances only support local plugin paths.
+    local p
+    for p in "$@"; do
+        if is_git_plugin_spec "$p"; then
+            echo "Error: git plugin specs are not supported for dev instances (use a testing instance instead): $p" >&2
+            exit 1
+        fi
+    done
 
     # Check host before any build/start operations
     ensure_host "moodle-${CFG_NAME}.test"
 
+    # Make sure the Moodle zip is available before Docker tries to COPY it.
+    ensure_moodle_zip "$CFG_VERSION"
+
     generate_dev_override "$CFG_NAME" "$@"
 
+    # Ensure BASE_TAG and other compose env vars are set before any operation
+    # that references them (e.g. pulling the base image).
+    dev_compose_env
+
+    local DEV_IMAGE="tuchsoft/moodle:${CFG_VERSION}-${PHP}"
+
     if [ "$existing" = 1 ]; then
-        echo "Starting existing instance '$CFG_NAME'..."
-        compose_dev up -d
+        if [ "$rebuild" = 1 ]; then
+            echo "Rebuilding and starting instance '$CFG_NAME'..."
+            save_instance_config "$CFG_NAME" || true
+            echo "Pulling latest base image tuchsoft/moodle-base:${BASE_TAG}..."
+            docker pull "tuchsoft/moodle-base:${BASE_TAG}" || true
+            OLD_ID=$(docker image inspect "$DEV_IMAGE" --format '{{.ID}}' 2>/dev/null || true)
+            compose_dev build
+            compose_dev up -d
+            if [ -n "$OLD_ID" ]; then
+                echo "Removing previous image $OLD_ID..."
+                docker rmi "$OLD_ID" 2>/dev/null || true
+            fi
+        else
+            echo "Starting existing instance '$CFG_NAME'..."
+            compose_dev up -d
+        fi
+        # Existing instances keep config.php in the container filesystem, which is
+        # lost on image rebuild. Restore a saved copy if we have one, and make sure
+        # we persist a copy for next time.
+        restore_instance_config "$CFG_NAME" || true
+        save_instance_config "$CFG_NAME" || true
     else
         echo "Creating new instance '$CFG_NAME' (Moodle $CFG_VERSION, port $CFG_PORT)..."
-        compose_dev up -d --build
+        if docker image inspect "$DEV_IMAGE" >/dev/null 2>&1; then
+            echo "Using existing image $DEV_IMAGE"
+            compose_dev up -d
+        else
+            echo "Pulling latest base image tuchsoft/moodle-base:${BASE_TAG}..."
+            docker pull "tuchsoft/moodle-base:${BASE_TAG}" || true
+            echo "Building image $DEV_IMAGE..."
+            compose_dev build
+            compose_dev up -d
+        fi
     fi
 
     wait_for_db_dev
@@ -793,16 +1072,16 @@ up_dev() {
             die "Instance exists but the database looks empty/broken. Use --fresh to reinstall."
         fi
     else
-        compose_dev exec -T webserver sh -c 'rm -f /var/www/html/config.php' || true
         install_moodle_dev "http://moodle-${CFG_NAME}.test:${CFG_PORT}"
+        save_instance_config "$CFG_NAME" || true
     fi
 
     open_moodle "http://moodle-${CFG_NAME}.test:${CFG_PORT}"
 }
 
 up_testing() {
-    local existing="$1"
-    shift
+    local existing="$1" rebuild="$2"
+    shift 2
     local plugins=("$@")
     local dir
 
@@ -831,17 +1110,23 @@ up_testing() {
         echo "Creating new testing instance '$CFG_NAME' (Moodle $CFG_VERSION, port $CFG_PORT)..."
         echo "This may ask for your password to fix vendor/bin permissions."
         cp "$MOODLE_DOCKER_DIR/config.docker-template.php" "$www/config.php"
-        compose_testing up -d
-        compose_testing exec -T webserver composer -d /var/www/html install --no-interaction
-        compose_testing exec -T webserver php admin/tool/behat/cli/init.php --disable-composer=1
-        compose_testing exec -T webserver php admin/tool/phpunit/cli/init.php --disable-composer=1
+        compose_testing up -d --build
+        compose_testing exec -T -u www-data webserver composer -d /var/www/html install --no-interaction
         if [ ${#plugins[@]} -gt 0 ]; then
-            local p
-            for p in "${plugins[@]}"; do sync_one_plugin "$p"; done
+            local p resolved
+            for p in "${plugins[@]}"; do
+                resolved="$(resolve_plugin_spec "$CFG_NAME" "$p")" || exit 1
+                sync_one_plugin "$resolved"
+            done
         fi
         if [ "${CFG_BIND:-0}" != "1" ]; then
-            chmod -R +x "$www/vendor/bin" 2>/dev/null || sudo chmod -R +x "$www/vendor/bin"
+            compose_testing exec -T -u root webserver chmod -R +x /var/www/html/vendor/bin
         fi
+        compose_testing exec -T -u www-data webserver php "$(container_docroot)/admin/tool/behat/cli/init.php" --disable-composer=1
+        compose_testing exec -T -u www-data webserver php "$(container_docroot)/admin/tool/phpunit/cli/init.php" --disable-composer=1
+    elif [ "$rebuild" = 1 ]; then
+        echo "Rebuilding and starting testing instance '$CFG_NAME'..."
+        compose_testing up -d --build
     else
         echo "Starting existing testing instance '$CFG_NAME'..."
         compose_testing up -d
@@ -869,7 +1154,74 @@ cmd_destroy() {
     echo "Instance '$NAME' destroyed."
 }
 
+# Minimal JSON string escaping for cmd_ls --json
+json_str() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    printf '%s' "$s"
+}
+
 cmd_ls() {
+    local json=0
+    if [ "${1:-}" = "--json" ]; then
+        json=1
+        shift
+    fi
+
+    if [ $# -gt 0 ]; then
+        usage_ls
+        exit 1
+    fi
+
+    if [ $json -eq 1 ]; then
+        local json_out="["
+        local first=1
+        [ -d "$INSTANCES_DIR" ] || { echo '[]'; return 0; }
+        local dir name status plugins_json firstp p
+        for dir in "$INSTANCES_DIR"/*/; do
+            [ -d "$dir" ] || continue
+            name="$(basename "$dir")"
+            read_config "$name"
+            status="stopped"
+            if docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .; then
+                status="running"
+            fi
+
+            plugins_json="["
+            firstp=1
+            if [ ${#CFG_PLUGINS[@]} -gt 0 ]; then
+                for p in "${CFG_PLUGINS[@]}"; do
+                    if [ $firstp -eq 1 ]; then
+                        firstp=0
+                    else
+                        plugins_json+=","
+                    fi
+                    plugins_json+="\"$(json_str "$p")\""
+                done
+            fi
+            plugins_json+="]"
+
+            if [ $first -eq 1 ]; then
+                first=0
+            else
+                json_out+=","
+            fi
+            json_out+="{\"name\":\"$(json_str "$name")\","
+            json_out+="\"version\":\"$(json_str "$CFG_VERSION")\","
+            json_out+="\"mode\":\"$(json_str "$CFG_MODE")\","
+            json_out+="\"port\":$(json_str "${CFG_PORT:-0}"),"
+            json_out+="\"status\":\"$(json_str "$status")\","
+            json_out+="\"plugins\":$plugins_json}"
+        done
+        json_out+="]"
+        echo "$json_out"
+        return 0
+    fi
+
     printf '%-14s %-9s %-9s %-6s %-9s %s\n' NAME VERSION MODE PORT STATUS PLUGINS
     [ -d "$INSTANCES_DIR" ] || return 0
     local dir name status plugins_str
@@ -898,9 +1250,15 @@ cmd_exec() {
     local NAME="$1"
     shift
     read_config "$NAME"
-    [ "${1:-}" = "--" ] && shift
+    local USER="www-data"
+    while [ "${1:-}" = "--" ] || [ "${1:-}" = "--root" ]; do
+        case "$1" in
+        --) shift; break ;;
+        --root) USER="root"; shift ;;
+        esac
+    done
     [ $# -ge 1 ] || die "Specify a command. See: moodle exec -h"
-    compose_instance exec -T webserver "$@"
+    compose_instance exec -T -u "$USER" webserver "$@"
 }
 
 cmd_moosh() {
@@ -915,13 +1273,9 @@ cmd_moosh() {
     [ $# -ge 1 ] || die "Specify a moosh command. See: moodle moosh -h"
 
     local WWWROOT
-    if has_public "$CFG_VERSION"; then
-         WWWROOT="/var/www/html/public/"
-    else
-         WWWROOT="/var/www/html/"
-    fi
+    WWWROOT="$(container_docroot)"
 
-    compose_instance exec -T -w "$WWWROOT" webserver moosh "$@"
+    compose_instance exec -T -u www-data -w "$WWWROOT" webserver moosh "$@"
 }
 
 cmd_sync() {
@@ -958,8 +1312,11 @@ cmd_sync() {
     fi
     [ ${#PLUGINS[@]} -gt 0 ] || die "No plugins to sync (instance has none configured; pass -P local:target)."
 
-    local p
-    for p in "${PLUGINS[@]}"; do sync_one_plugin "$p"; done
+    local p resolved
+    for p in "${PLUGINS[@]}"; do
+        resolved="$(resolve_plugin_spec "$CFG_NAME" "$p")" || exit 1
+        sync_one_plugin "$resolved"
+    done
 
     write_config "$CFG_NAME" "$CFG_VERSION" "$CFG_MODE" "$CFG_PORT" "$CFG_DB" "$CFG_BROWSER" "$CFG_WITH" "$CFG_BIND" "${PLUGINS[@]}"
 }
@@ -972,28 +1329,78 @@ cmd_xdebug() {
     local NAME="$1"
     read_config "$NAME"
     require_dev_instance
-    compose_dev exec -T webserver docker-php-ext-enable xdebug || true
+    compose_dev exec -T -u www-data webserver docker-php-ext-enable xdebug || true
     compose_dev restart webserver
     echo "Xdebug enabled for '$NAME'. Add a PHP Server named 'moodle-${NAME}' (host 'moodle-${NAME}.test') under PhpStorm > Settings > PHP > Servers."
 }
 
 cmd_check() {
+    echo "DEPRECATED: 'moodle check' is deprecated. Use 'moodle checklist' instead (it covers all the same checks except phpcs)."
+    echo "If you need phpcs specifically, use: moodle ci <name> -- phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex='TODO:' <plugin>"
+    echo ""
     if [ $# -lt 2 ]; then
         usage_check
+        exit 1
+    fi
+
+    local NAME="$1" PLUGIN_ARG="$2" FORCE=0
+    shift 2
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --force)
+            FORCE=1
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            die "Unknown option: $1 (see: moodle check -h)"
+            ;;
+        *)
+            die "Unexpected argument: $1 (see: moodle check -h)"
+            ;;
+        esac
+    done
+
+    if [ "$FORCE" -ne 1 ]; then
+        exit 0
+    fi
+
+    read_config "$NAME"
+    push_moodle_cs_xml
+    local PLUGIN
+    PLUGIN="$(get_plugin_path "$PLUGIN_ARG")"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci validate -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci mustache -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci savepoints -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phplint -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phpmd -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex="TODO:" "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phpdoc -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci grunt -n -t gherkinlint "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci grunt -n -t stylelint "$PLUGIN"
+}
+
+cmd_checklist() {
+    if [ $# -lt 2 ]; then
+        usage_checklist
         exit 1
     fi
     read_config "$1"
     local PLUGIN
     PLUGIN="$(get_plugin_path "$2")"
-    compose_instance exec -T webserver moodle-plugin-ci validate -n "$PLUGIN"
-    compose_instance exec -T webserver moodle-plugin-ci mustache -n "$PLUGIN"
-    compose_instance exec -T webserver moodle-plugin-ci savepoints -n "$PLUGIN"
-    compose_instance exec -T webserver moodle-plugin-ci phplint -n "$PLUGIN"
-    compose_instance exec -T webserver moodle-plugin-ci phpmd -n "$PLUGIN"
-    compose_instance exec -T webserver moodle-plugin-ci phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex="TODO:" "$PLUGIN"
-    compose_instance exec -T webserver moodle-plugin-ci phpdoc -n "$PLUGIN"
-    compose_instance exec -T webserver moodle-plugin-ci grunt -n -t gherkinlint "$PLUGIN"
-    compose_instance exec -T webserver moodle-plugin-ci grunt -n -t stylelint "$PLUGIN"
+    shift 2
+    # moodle-checklist expects options BEFORE the plugin argument.
+    # Allow users to pass an optional '--' separator for consistency with the
+    # rest of the moodle CLI (ci/grunt also accept '-- <args...>').
+    if [ "${1:-}" = "--" ]; then
+        shift
+    fi
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver \
+        moodle-checklist check "$@" "$PLUGIN"
 }
 
 cmd_test() {
@@ -1008,8 +1415,8 @@ cmd_test() {
     local plugin_arg PLUGIN
     for plugin_arg in "$@"; do
         PLUGIN="$(get_plugin_path "$plugin_arg")"
-        compose_testing exec -T webserver moodle-plugin-ci phpunit -n "$PLUGIN"
-        compose_testing exec -T webserver moodle-plugin-ci behat -n "$PLUGIN"
+        compose_testing exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phpunit -n -m "$(container_docroot)" "$PLUGIN"
+        compose_testing exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci behat -n -m "$(container_docroot)" "$PLUGIN"
     done
 }
 
@@ -1023,11 +1430,11 @@ cmd_js() {
     read_config "$NAME"
     local PLUGIN
     PLUGIN="$(get_plugin_path "$PLUGIN_ARG")"
-    
+
     if [ "$CFG_MODE" = "dev" ]; then
-        compose_instance exec -T -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" amd yui
+        compose_instance exec -T -u www-data -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" amd yui
     else
-        compose_instance exec -T webserver moodle-plugin-ci grunt -n -t amd -t yui -m /var/www/html "$@" "$PLUGIN"
+        compose_instance exec -T -u www-data webserver moodle-plugin-ci grunt -n -t amd -t yui -m "$(container_docroot)" "$@" "$PLUGIN"
     fi
 }
 
@@ -1039,7 +1446,15 @@ cmd_fix() {
     read_config "$1"
     local PLUGIN
     PLUGIN="$(get_plugin_path "$2")"
-    compose_instance exec -T webserver moodle-plugin-ci phpcbf -s /var/www/moodle-cs.xml -n "$PLUGIN"
+    shift 2
+    # moodle-checklist expects options BEFORE the plugin argument.
+    # Allow users to pass an optional '--' separator for consistency with the
+    # rest of the moodle CLI (ci/grunt also accept '-- <args...>').
+    if [ "${1:-}" = "--" ]; then
+        shift
+    fi
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver \
+        moodle-checklist fix "$@" "$PLUGIN"
 }
 
 cmd_ci() {
@@ -1052,7 +1467,7 @@ cmd_ci() {
     read_config "$NAME"
     [ "${1:-}" = "--" ] && shift
     [ $# -ge 1 ] || die "Specify a moodle-plugin-ci command. See: moodle ci -h"
-    compose_instance exec -T webserver moodle-plugin-ci "$@"
+    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci "$@"
 }
 
 cmd_style() {
@@ -1065,11 +1480,11 @@ cmd_style() {
     read_config "$NAME"
     local PLUGIN
     PLUGIN="$(get_plugin_path "$PLUGIN_ARG")"
-    
+
     if [ "$CFG_MODE" = "dev" ]; then
-        compose_instance exec -T -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" css
+        compose_instance exec -T -u www-data -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" css
     else
-        compose_instance exec -T webserver moodle-plugin-ci grunt -n -t css -m /var/www/html "$@" "$PLUGIN"
+        compose_instance exec -T -u www-data webserver moodle-plugin-ci grunt -n -t css -m "$(container_docroot)" "$@" "$PLUGIN"
     fi
 }
 
@@ -1083,7 +1498,7 @@ cmd_grunt() {
     read_config "$NAME"
     [ "${1:-}" = "--" ] && shift
     [ $# -ge 1 ] || die "Specify grunt arguments. See: moodle grunt -h"
-    compose_instance exec -T -w /var/www/html webserver npx grunt "$@"
+    compose_instance exec -T -u www-data -w /var/www/html webserver npx grunt "$@"
 }
 
 cmd_init() {

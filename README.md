@@ -23,7 +23,7 @@ moodle-plugin-ci).
 
 - An instance is identified by a **name**, not a version. `moodle up <name> -v <version> -p <port>`
   creates it; the version is a stored property from then on, reused by every later command.
-- Both **dev** and **testing** instances run on the same unified Docker image (`tuchsoft/moodle:${VERSION}-${PHP_VERSION}`), built on-the-fly by `moodle up` from a base image (`tuchsoft/moodle-base:${PHP_VERSION}`) containing moosh, moodle-plugin-ci, Node.js/npm, xdebug, and PHP extensions.
+- Both **dev** and **testing** instances run on the same unified Docker image (`tuchsoft/moodle:${VERSION}-${PHP_VERSION}`), built on-the-fly by `moodle up` from a base image (`tuchsoft/moodle-base:${PHP_VERSION}`) containing moosh/moosh2, moodle-plugin-ci, Node.js/npm, xdebug, and PHP extensions. Moodle 5.2+ images use **moosh2**; older versions keep legacy moosh.
 - The only difference between dev and testing is how plugins are delivered: **dev** uses live bind mounts (`-P`); **testing** uses a copy-seed tree refreshed with `moodle sync <name>`.
 - Mode-agnostic commands (`moosh`, `check`, `fix`, `ci`, `js`, `style`, `grunt`) work identically on both dev and testing instances.
 - Restricted commands/options: `moodle xdebug` is dev-only; `moodle sync`, `--with`, `--browser`, and `--bind` are testing-only.
@@ -41,6 +41,7 @@ moodle up ci2 -v 502 -t -p 8581 --db mariadb --browser chrome --with faildump
 moodle up ci3 -v 502 -t -p 8582 --with faildump,vnc  # watch behat tests via VNC
 
 moodle ls                                        # list all instances
+moodle ls --json                                 # list all instances as JSON
 moodle down main                                 # stop (state kept)
 moodle destroy feat                              # stop + remove containers/volumes/state
 
@@ -62,7 +63,7 @@ Run `moodle help` for the full command list, or `moodle <command> -h` for a comm
 
 ## Notes
 
-- **Image architecture:** `phpmoodle/Dockerfile` builds base images (`tuchsoft/moodle-base:${PHP_VERSION}` and `-oracle`) from `moodlehq/moodle-php-apache`, bundling moosh, moodle-plugin-ci, the correct Node.js/npm major version per Moodle version, xdebug, and PHP extensions. `phpmoodle/dev.Dockerfile` builds the final `tuchsoft/moodle:${VERSION}-${PHP_VERSION}` image on-the-fly during `moodle up` by extracting the Moodle zip and running `npm install`.
+- **Image architecture:** `phpmoodle/Dockerfile` builds base images (`tuchsoft/moodle-base:${PHP_VERSION}` and `-oracle`) from `moodlehq/moodle-php-apache`, bundling moosh/moosh2, moodle-plugin-ci, the correct Node.js/npm major version per Moodle version, xdebug, and PHP extensions. The base image gates the binaries by PHP version: PHP < 8.3 gets only legacy moosh, PHP 8.3–8.6 gets both, and PHP > 8.6 gets only moosh2. `phpmoodle/dev.Dockerfile` builds the final `tuchsoft/moodle:${VERSION}-${PHP_VERSION}` image on-the-fly during `moodle up` by extracting the Moodle zip and running `npm install`; for Moodle 5.2+ it switches `/usr/local/bin/moosh` to moosh2.
 - **Oracle DB support:** `--db oracle` selects the `-oracle` base image tag, which compiles the `oci8` PHP extension - slower to build, and Oracle's client has historically weak arm64 (Apple Silicon) support. Non-oracle flavours stay on the fast default base image.
 - Testing DB/browser/extra-services overlays (`--db`, `--browser`, `--with`) are wired purely
   through `moodle-docker-compose`'s own env-var switches - see
