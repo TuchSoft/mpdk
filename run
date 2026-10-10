@@ -357,6 +357,15 @@ instance_exists() {
     [ -f "$(state_dir "$1")/config.env" ]
 }
 
+# Host port recorded for an instance, without dying when it is unknown (unlike
+# read_config). Empty for an instance that does not exist here.
+instance_port_from_state() {
+    local file
+    file="$(state_dir "${1:-}")/config.env"
+    [ -f "$file" ] || return 0
+    awk -F= '/^CFG_PORT=/ { print $2; exit }' "$file"
+}
+
 # Format a Unix timestamp to a human-readable local date/time.
 # Tries GNU date first, then BSD date, then falls back to the raw timestamp.
 format_date() {
@@ -2397,6 +2406,26 @@ cmd_availablehost() {
     die "No available hosts found in $hostfile"
 }
 
+# Internal command, deliberately not listed in usage(): prints how the context
+# and the hostname resolve, as KEY=value, so tests and tooling can check them.
+# It resolves from the local configuration only, and skips the remote checks of
+# ctx_validate, so it also works when the remote machine is unreachable - which
+# is exactly how the hostname convention is verified without the remote on.
+cmd__ctxenv() {
+    local name="${1:-}" host="" url=""
+    CFG_PORT="$(instance_port_from_state "$name")"
+    if [ -n "$name" ]; then
+        host="$(instance_host "$name")"
+        url="$(instance_url "$name")"
+    fi
+    echo "MOODLE_CONTEXT=$MOODLE_CONTEXT"
+    echo "CTX_IP=$(ctx_ip "$MOODLE_CONTEXT")"
+    echo "CTX_ROOT=$(ctx_root "$MOODLE_CONTEXT")"
+    echo "HOST=$host"
+    echo "URL=$url"
+    echo "UNATTENDED=${MOODLE_UNATTENDED:-0}"
+}
+
 cmd_ref() {
     local topic="${1:-}"
     if [ -z "$topic" ]; then
@@ -2654,6 +2683,15 @@ main() {
             usage
         fi
         exit 0
+    fi
+
+    # _ctxenv is an internal resolution helper: it never delegates and only
+    # needs the context name to be known, so it keeps working against an
+    # unreachable remote machine.
+    if [ "$COMMAND" = "_ctxenv" ]; then
+        ctx_validate name-only
+        cmd__ctxenv "$@"
+        return $?
     fi
 
     ctx_validate
