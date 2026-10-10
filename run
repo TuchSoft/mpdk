@@ -322,6 +322,14 @@ ensure_host() {
     fi
 
     # Notify user to sync Gas Mask
+    # MOODLE_UNATTENDED=1 (agents and automation) never blocks on this: the
+    # entry is still added to Gas Mask, but a missing /etc/hosts line is a
+    # warning instead of a dead end, and no sound is played.
+    if [ "${MOODLE_UNATTENDED:-0}" = "1" ]; then
+        echo "Warning: host '$HOST' is in Gas Mask but not in $SYSTEM_HOSTS yet. Sync or start Gas Mask to apply it." >&2
+        return 0
+    fi
+
     say -v "Allison" "Please sync or start Gas Mask!"
     echo ""
     echo "Error: Host '$HOST' added to Gas Mask but not yet in /etc/hosts."
@@ -332,6 +340,12 @@ ensure_host() {
 }
 
 open_moodle() {
+    # Agents and automation never want a browser window, here or on a remote
+    # machine; the URL is printed instead so it stays discoverable.
+    if [ "${MOODLE_UNATTENDED:-0}" = "1" ]; then
+        echo "Not opening a browser (MOODLE_UNATTENDED=1): $1"
+        return 0
+    fi
     open "$1"
 }
 
