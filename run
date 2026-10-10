@@ -1412,7 +1412,8 @@ Return the first available hostname from the predefined hosts list that is not
 in use by any active instance.
 
 Reads from predefined-moodle-host.hst and cross-references with active Docker
-containers to find an available moodle-{name}.test hostname.
+containers to find an available hostname, namespaced by the active context:
+moodle-<context>-<name>.test (use --docker-context to ask for another machine).
 EOF
 }
 
@@ -1563,7 +1564,7 @@ up_dev() {
     done
 
     # Check host before any build/start operations
-    ensure_host "moodle-${CFG_NAME}.test"
+    ensure_host "$(instance_host)"
 
     # Make sure the Moodle zip is available before Docker tries to COPY it.
     ensure_moodle_zip "$CFG_VERSION"
@@ -1621,11 +1622,11 @@ up_dev() {
             die "Instance exists but the database looks empty/broken. Use --fresh to reinstall."
         fi
     else
-        install_moodle_dev "http://moodle-${CFG_NAME}.test:${CFG_PORT}"
+        install_moodle_dev "$(instance_url)"
         save_instance_config "$CFG_NAME" || true
     fi
 
-    open_moodle "http://moodle-${CFG_NAME}.test:${CFG_PORT}"
+    open_moodle "$(instance_url)"
 }
 
 up_testing() {
@@ -1635,7 +1636,7 @@ up_testing() {
     local dir
 
     # Check host before any build/start operations
-    ensure_host "moodle-${CFG_NAME}.test"
+    ensure_host "$(instance_host)"
 
     dir="$(state_dir "$CFG_NAME")"
 
@@ -2114,7 +2115,7 @@ cmd_xdebug() {
     require_dev_instance
     compose_dev exec -T -u www-data webserver docker-php-ext-enable xdebug || true
     compose_dev restart webserver
-    echo "Xdebug enabled for '$NAME'. Add a PHP Server named 'moodle-${NAME}' (host 'moodle-${NAME}.test') under PhpStorm > Settings > PHP > Servers."
+    echo "Xdebug enabled for '$NAME'. Add a PHP Server named 'moodle-${NAME}' (host '$(instance_host "$NAME")') under PhpStorm > Settings > PHP > Servers."
 }
 
 cmd_check() {
@@ -2334,7 +2335,9 @@ cmd_availablehost() {
 
     [ -f "$hostfile" ] || die "Host file not found: $hostfile"
 
-    # Get list of active instance names from Docker
+    # Get list of active instance names from Docker. Project names are
+    # moodle-<instance>, without the context, so a name in use here is skipped
+    # regardless of which context owns it.
     local active_names
     active_names=$(docker ps --filter 'label=com.docker.compose.project' --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | grep '^moodle-' | sed 's/^moodle-//' | sort -u)
 
@@ -2350,13 +2353,17 @@ cmd_availablehost() {
         name=$(echo "$hostname" | sed -E 's/^moodle-([^.]+)\.test$/\1/')
         [ "$name" = "$hostname" ] && continue  # Didn't match pattern, skip
 
+        # Pool entries may already carry a context prefix: strip it, so the name
+        # is re-emitted for the active context exactly once.
+        name="${name#"$MOODLE_CONTEXT"-}"
+
         # Check if this name is in use
         if echo "$active_names" | grep -qxF "$name"; then
             continue  # In use, skip
         fi
 
-        # Found an available host
-        echo "$hostname"
+        # Found an available host, namespaced by the active context
+        echo "moodle-${MOODLE_CONTEXT}-${name}.test"
         return 0
     done < "$hostfile"
 
