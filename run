@@ -2767,6 +2767,8 @@ job_load() {
     JOB_PID=""
     JOB_LOG=""
     JOB_ROOT=""
+    JOB_ENVS=()
+    JOB_LOCKS=()
     [ -f "$home/$id.env" ] || return 1
     . "$home/$id.env"
     [ -f "$home/$id.rc" ] && . "$home/$id.rc"
@@ -2866,22 +2868,123 @@ job_detach() {
     echo "$JOB_DETACH_PID" >"$home/$id.pid"
 }
 
+# --- Registry root, locks, and array declarations for the runner ------------
+#
+# Everything the CLI needs to keep *outside* the repo: the job registry (which
+# has its own comment block above) and the lock directory. $HOME, not the repo,
+# because a re-provisioning rsync of a checkout must not delete either, and
+# because a lock only ever means something to the machine that holds it.
+matrix_home() {
+    echo "${MOODLE_MATRIX_DIR:-$HOME/.moodle-matrix}"
+}
+
+# Directory that represents the lock <key>. A directory, not a file: mkdir is
+# atomic on every filesystem this runs on, so two runners cannot both hold it.
+lock_dir() {
+    echo "$(matrix_home)/locks/$(printf '%s' "$1" | sed 's/[^A-Za-z0-9_.-]/-/g').lock"
+}
+
+# Takes the lock <key>, waiting for it instead of running twice on the same
+# resource. A lock whose holder is gone (killed runner, reboot) is taken over,
+# so a dead job can never block the queue forever. Returns 1 on timeout.
+lock_wait() {
+    local key="$1" timeout="${2:-0}" dir pid waited=0
+    dir="$(lock_dir "$key")"
+    mkdir -p "$(dirname "$dir")" 2>/dev/null || return 1
+    while ! mkdir "$dir" 2>/dev/null; do
+        pid="$(cat "$dir/pid" 2>/dev/null || true)"
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            echo "Lock '$key' was left behind by pid $pid: taking it over." >&2
+            rm -rf "$dir" 2>/dev/null || true
+            continue
+        fi
+        if [ "$timeout" -gt 0 ] && [ "$waited" -ge "$timeout" ]; then
+            return 1
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    echo "$$" >"$dir/pid" 2>/dev/null || true
+    return 0
+}
+
+lock_release() {
+    local dir
+    dir="$(lock_dir "$1")"
+    rm -rf "$dir" 2>/dev/null || true
+}
+
+# Emits '<name>=( <q> <q> )' for the given values, with %q quoting, so a list can
+# be written into a file that is later sourced by the runner or by job_load.
+# An empty list gives '<name>=()'.
+array_decl() {
+    local name="$1" out
+    shift
+    out="$name=("
+    local v
+    for v in "$@"; do out="$out $(printf '%q' "$v")"; done
+    printf '%s)\n' "$out"
+}
+
+
 # moodle job start <moodle-command> [args...]
 cmd_job_start() {
+    # Our own options come first and are repeatable; the first thing that is not
+    # one of them is the moodle command to run.
+    local job_envs=() job_locks=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -h | --help)
+            usage_job
+            exit 0
+            ;;
+        --env)
+            [ -n "${2:-}" ] || die "Option --env needs K=V."
+            case "$2" in
+            [A-Za-z_]*=*) job_envs+=("$2") ;;
+            *) die "Option --env needs K=V with a shell-safe name, got '$2'." ;;
+            esac
+            shift 2
+            ;;
+        --env=*)
+            case "${1#--env=}" in
+            [A-Za-z_]*=*) job_envs+=("${1#--env=}") ;;
+            *) die "Option --env needs K=V with a shell-safe name, got '${1#--env=}'." ;;
+            esac
+            shift
+            ;;
+        --lock)
+            [ -n "${2:-}" ] || die "Option --lock needs a lock name."
+            job_locks+=("$2")
+            shift 2
+            ;;
+        --lock=*)
+            job_locks+=("${1#--lock=}")
+            shift
+            ;;
+        *)
+            break
+            ;;
+        esac
+    done
+
     if [ $# -lt 1 ]; then
         echo "Error: 'moodle job start' wants a moodle command to run." >&2
-        echo "Usage: moodle job start <moodle-command> [args...]   (see: moodle job -h)" >&2
+        echo "Usage: moodle job start [--env K=V] [--lock <key>] <moodle-command> [args...]   (see: moodle job -h)" >&2
         exit 1
     fi
-    case "$1" in
-    -h | --help)
-        usage_job
-        exit 0
-        ;;
-    esac
 
     local command="$1"
     shift
+
+    # Lock directories are resolved here, so the runner only has to mkdir and
+    # rm them and cannot disagree with this machine about where they live.
+    local lock_dirs=() k
+    for k in "${job_locks[@]}"; do
+        mkdir -p "$(dirname "$(lock_dir "$k")")" ||
+            die "Cannot create the lock directory for '$k'."
+        lock_dirs+=("$(lock_dir "$k")")
+    done
 
     local home id env_file log rc_file wrapper
     home="$(job_home)"
@@ -2919,6 +3022,16 @@ cmd_job_start() {
         printf 'export PATH=%q\n' "$PATH"
         printf 'export MOODLE_CONTEXT=%q\n' "$MOODLE_CONTEXT"
         echo 'export MOODLE_UNATTENDED=1'
+        # The environment this job was started with (--env): exported in the
+        # runner, because 'docker compose exec' does not forward the caller's
+        # environment into the container on its own.
+        local e
+        for e in "${job_envs[@]}"; do
+            printf 'export %q\n' "$e"
+        done
+        # Locks (--lock): resolved by the caller, so the runner only mkdir/rm's
+        # them and cannot disagree about where they live.
+        array_decl JOB_LOCK_DIRS "${lock_dirs[@]}"
         cat <<'JOB_RUNNER'
 cd "$JOB_ROOT" || exit 1
 
@@ -2939,7 +3052,40 @@ finish() {
     echo "" >>"$JOB_LOG"
     echo "=== exit $rc at $(date '+%Y-%m-%d %H:%M:%S %z') ===" >>"$JOB_LOG"
 }
-trap 'finish $?' EXIT
+
+# Take the locks this job was given, waiting for a busy one instead of running
+# beside the job that holds it. A lock whose holder has disappeared is taken
+# over: a killed runner must not block the queue for good.
+acquire_locks() {
+    local d pid waited
+    for d in "${JOB_LOCK_DIRS[@]}"; do
+        waited=0
+        while ! mkdir "$d" 2>/dev/null; do
+            pid="$(cat "$d/pid" 2>/dev/null || true)"
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+                echo "lock $d was left behind by pid $pid: taking it over"
+                rm -rf "$d" 2>/dev/null || true
+                continue
+            fi
+            [ "$waited" = 0 ] && echo "waiting for lock $d (held by pid ${pid:-?})"
+            sleep 2
+            waited=$((waited + 2))
+        done
+        echo "$$" >"$d/pid" 2>/dev/null || true
+        echo "lock taken: $d"
+    done
+}
+
+release_locks() {
+    local d
+    for d in "${JOB_LOCK_DIRS[@]}"; do
+        rm -rf "$d" 2>/dev/null || true
+    done
+}
+
+# Release before recording the outcome, so a finished job never leaves a lock
+# behind even when it failed or was signalled.
+trap 'rc=$?; release_locks; finish "$rc"' EXIT
 
 # The header lands in the log first, so 'moodle job log' says what ran and when
 # even when the command itself prints nothing.
@@ -2950,6 +3096,10 @@ trap 'finish $?' EXIT
     echo "started:  $(date '+%Y-%m-%d %H:%M:%S %z')"
     echo ""
 } >>"$JOB_LOG" 2>&1
+
+# Wait for this job's turn only after saying what it is: a job sitting in the
+# queue should read as a queued job, not as a silent one.
+acquire_locks
 
 JOB_RUNNER
         printf '"$JOB_ROOT/run"'
@@ -2978,6 +3128,8 @@ JOB_RUNNER2
         printf 'JOB_PID=%q\n' "$JOB_DETACH_PID"
         printf 'JOB_LOG=%q\n' "$log"
         printf 'JOB_ROOT=%q\n' "$ROOT"
+        array_decl JOB_ENVS "${job_envs[@]}"
+        array_decl JOB_LOCKS "${job_locks[@]}"
     } >"$env_file"
 
     # From another machine the registry of a remote context is reached with the
@@ -3074,6 +3226,12 @@ cmd_job_status() {
     printf '%-10s %s\n' "Duration" "$(job_duration "$(job_elapsed)")"
     printf '%-10s %s\n' "Exit code" "${JOB_EXIT:--}"
     printf '%-10s %s\n' "Runner" "${JOB_MODE} ${JOB_UNIT}${JOB_PID}"
+    if [ ${#JOB_LOCKS[@]} -gt 0 ]; then
+        printf '%-10s %s\n' "Locks" "${JOB_LOCKS[*]}"
+    fi
+    if [ ${#JOB_ENVS[@]} -gt 0 ]; then
+        printf '%-10s %s\n' "Env" "$(printf '%s ' "${JOB_ENVS[@]}" | sed 's/ $//')"
+    fi
     printf '%-10s %s\n' "Log" "$JOB_LOG"
     if [ "$status" = failed ] && [ -z "${JOB_EXIT:-}" ]; then
         echo "           (the runner disappeared without recording an exit code: killed, or the machine rebooted)"
