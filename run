@@ -1176,6 +1176,10 @@ Code/frontend checks (both dev and testing)
 Meta
   init | selfupdate | availablehost
 
+Global options (any command, in any position)
+  --docker-context <name>       run the command on the machine that owns <name>
+                                (see contexts.conf; default is the '*' line)
+
 Reference (for LLMs and ai agents, read before use)
   ref <readme|moosh>     Show reference document (e.g., \`moodle ref readme\` show info about this utility)
 
@@ -1206,6 +1210,9 @@ Options:
       --browser <b>              testing only: firefox (default) | chrome
       --bind                     testing only: bind versions/<v> directly instead of copy-seeding
   -h, --help                     Show this help
+
+Global options:
+      --docker-context <name>    Run on the machine that owns the context (see contexts.conf)
 
 Examples:
   moodle up main -v 502 -p 8080
@@ -1240,6 +1247,9 @@ Usage: moodle ls [--json] [--long]
 List all instances: name, version, mode, port, status, plugins.
 With --long, also show created date, host size, database, and base image.
 With --json, output a JSON array of objects instead of the table.
+
+Global options:
+      --docker-context <name>    List the instances of that machine instead (see contexts.conf)
 EOF
 }
 
@@ -1286,6 +1296,10 @@ credentials) and then copied into the container.
 Refs must be tags or full commit SHAs; branches are not supported.
 With no -P given, re-syncs the plugin list already stored on the instance
 (set via 'up -P ...').
+
+Global options:
+      --docker-context <name>    Sync into the instance of that machine (see contexts.conf)
+      -P local:target            a local path must exist on that machine, not here
 EOF
 }
 
@@ -1325,6 +1339,9 @@ usage_test() {
 Usage: moodle test <name> <plugin> [<plugin>...]
 
 Run phpunit + behat for one or more plugins in a testing instance.
+
+Global options:
+      --docker-context <name>    Run the tests on that machine instead (see contexts.conf)
 EOF
 }
 
@@ -2383,6 +2400,70 @@ cmd_ref() {
 }
 
 
+# --- Context resolution and delegation ---
+
+# Extracts the global --docker-context flag from the argument list, storing the
+# remaining arguments in CTX_ARGV and the requested name in CTX_FLAG. Valid in
+# any position ('ls --docker-context xeon' == '--docker-context xeon ls'). The
+# scan stops at the first '--': everything after it belongs to the container
+# command and must be passed through untouched.
+ctx_parse_args() {
+    CTX_ARGV=()
+    CTX_FLAG=""
+    local stop=0
+    while [ $# -gt 0 ]; do
+        if [ "$stop" = 1 ]; then
+            CTX_ARGV+=("$1")
+            shift
+            continue
+        fi
+        case "$1" in
+        --)
+            stop=1
+            CTX_ARGV+=("$1")
+            shift
+            ;;
+        --docker-context)
+            if [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
+                die "Option --docker-context requires a context name. Known contexts: $(ctx_names | tr '\n' ' ')"
+            fi
+            CTX_FLAG="$2"
+            shift 2
+            ;;
+        --docker-context=*)
+            CTX_FLAG="${1#--docker-context=}"
+            if [ -z "$CTX_FLAG" ]; then
+                die "Option --docker-context requires a context name. Known contexts: $(ctx_names | tr '\n' ' ')"
+            fi
+            shift
+            ;;
+        *)
+            CTX_ARGV+=("$1")
+            shift
+            ;;
+        esac
+    done
+}
+
+# Resolves and validates the context before dispatching. 'name-only' checks
+# just that the context is known: _ctxenv uses it because it must keep working
+# when the remote machine is unreachable.
+ctx_validate() {
+    local mode="${1:-full}"
+    case " $(ctx_names | tr '\n' ' ') " in
+    *" $MOODLE_CONTEXT "*) ;;
+    *) die "Unknown docker context: '$MOODLE_CONTEXT'. Known contexts: $(ctx_names | tr '\n' ' ')" ;;
+    esac
+    [ "$mode" = "name-only" ] && return 0
+
+    # Local context: today's behaviour (docker presence is checked in main()).
+    # No network, no delay.
+    if ! ctx_is_remote "$MOODLE_CONTEXT"; then
+        return 0
+    fi
+}
+
+
 # --- Main dispatch ---
 
 main() {
@@ -2393,7 +2474,17 @@ main() {
         die "docker is required."
     fi
 
-    local COMMAND="${1:-}"
+    local COMMAND
+    # --docker-context is global and position-independent: strip it before the
+    # command name is read, so 'moodle --docker-context xeon ls' works too.
+    ctx_parse_args "$@"
+    set -- "${CTX_ARGV[@]}"
+    if [ -n "$CTX_FLAG" ]; then
+        MOODLE_CONTEXT="$CTX_FLAG"
+    fi
+    export MOODLE_CONTEXT
+
+    COMMAND="${1:-}"
 
     if [ -z "$COMMAND" ] || [ "$COMMAND" = "-h" ] || [ "$COMMAND" = "--help" ]; then
         usage
@@ -2416,6 +2507,8 @@ main() {
         fi
         exit 0
     fi
+
+    ctx_validate
 
     "cmd_$COMMAND" "$@"
 }
