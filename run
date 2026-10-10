@@ -118,7 +118,7 @@ ctx_local_ips() {
     if [ -z "${_CTX_LOCAL_IPS:-}" ]; then
         _CTX_LOCAL_IPS="$({ ifconfig 2>/dev/null || ip addr 2>/dev/null; } |
             awk '{ for (i = 1; i <= NF; i++) if ($i == "inet" || $i == "inet6") print $(i + 1) }' |
-            sed 's#/.*##' | tr -d '[:space:]' | tr '\n' ' ')"
+            sed 's#/.*##' | tr -d ' \t\r' | tr '\n' ' ')"
         [ -n "$_CTX_LOCAL_IPS" ] || _CTX_LOCAL_IPS="127.0.0.1 "
     fi
     echo "$_CTX_LOCAL_IPS"
