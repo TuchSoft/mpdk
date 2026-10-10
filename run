@@ -2713,9 +2713,11 @@ cmd_job_start() {
     wrapper="$home/$id.sh"
 
     # Full command line, recorded so the registry reads on its own even when the
-    # shell that started the job is long gone.
-    local cmdline="./run $command" arg
-    for arg in "$@"; do cmdline="$cmdline $arg"; done
+    # shell that started the job is long gone. Arguments are quoted the way a
+    # shell wants them: an argument with spaces stays one argument on the line
+    # instead of looking like three.
+    local cmdline="$(printf './run %q' "$command")" arg
+    for arg in "$@"; do cmdline="$cmdline $(printf '%q' "$arg")"; done
 
     # The runner. %q quoting keeps arguments with spaces or quotes intact, and
     # the log is opened in append mode: 'moodle job status' on a job that is
