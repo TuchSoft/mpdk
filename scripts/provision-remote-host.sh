@@ -439,10 +439,11 @@ step_rsync_repo() {
     ok "repository copied into $REMOTE_ROOT (files not in the source were pruned inside it only)"
 }
 
-# 8/9 - initialise the copy on the target: submodules + unzip of zip/ into
-# versions/ (that is what makes the tree usable by the moodle CLI).
+# 8/9 - initialise the copy on the target: submodules, unzip of zip/ into
+# versions/, and the host-side permissions the containers need to write in it
+# (that is what makes the tree usable by the moodle CLI).
 step_run_init() {
-    section "8/9 ./run init on the target"
+    section "8/9 initialise the target (submodules, zip, host permissions)"
     say "running: cd $REMOTE_ROOT && ./run init"
     say "(git submodules + unzip of zip/ into versions/: a few minutes; output follows)"
     if ! ssh_cmd "cd $(shq "$REMOTE_ROOT") && ./run init"; then
@@ -452,7 +453,45 @@ step_run_init() {
   - re-run this script: it is idempotent and will retry the same step."
     fi
     ok "./run init completed"
+
+    # Docker Desktop on the Mac hides this one: it maps file ownership
+    # (fakeowner), so a container UID can write into a bind mount owned by the
+    # desktop user. On Linux there is no such mapping: www-data (uid 33) cannot
+    # write into a tree owned by the login user, and the first 'up' dies with
+    #   /var/www/html/vendor does not exist and could not be created
+    # Share the www-data group, setgid the directories, and give them a default
+    # ACL so files created inside stay group-writable for both sides.
+    say "host permissions for the bind-mounted Moodle tree (Linux has no fakeowner)"
+
+    remote "id -nG $SSH_USER | grep -qw www-data"
+    if [ "$REMOTE_RC" -ne 0 ]; then
+        remote "sudo -n usermod -aG www-data $SSH_USER"
+        [ "$REMOTE_RC" -eq 0 ] || die "Could not add $SSH_USER to the www-data group on $TARGET."
+        ok "$SSH_USER added to the www-data group (effective from the next login)"
+    else
+        ok "$SSH_USER is already in the www-data group"
+    fi
+
+    remote "command -v setfacl >/dev/null 2>&1"
+    if [ "$REMOTE_RC" -ne 0 ]; then
+        remote "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y acl"
+        [ "$REMOTE_RC" -eq 0 ] || die "Could not install the 'acl' package on $TARGET; it provides the default ACL the containers need."
+    fi
+
+    local tree="$REMOTE_ROOT/instances"
+    remote "sudo -n mkdir -p $(shq "$tree") && sudo -n chgrp -R www-data $(shq "$tree") && sudo -n find $(shq "$tree") -type d -exec chmod 2775 {} + && sudo -n find $(shq "$tree") -type f -exec chmod 664 {} + && sudo -n setfacl -R -m g::rwx -m d:g::rwx -m d:o::rx $(shq "$tree")"
+    if [ "$REMOTE_RC" -ne 0 ]; then
+        err "the permission fix failed. Its output, verbatim:"
+        show_output "$REMOTE_OUT"
+        die "Run this by hand on $TARGET:
+  sudo chgrp -R www-data $REMOTE_ROOT/instances
+  sudo find $REMOTE_ROOT/instances -type d -exec chmod 2775 {} +
+  sudo find $REMOTE_ROOT/instances -type f -exec chmod 664 {} +
+  sudo setfacl -R -m g::rwx -m d:g::rwx -m d:o::rx $REMOTE_ROOT/instances"
+    fi
+    ok "instances/ is group-writable for www-data, with a default ACL"
 }
+
 
 # 9/9 - every check below can fail and fails the script.
 step_final_checks() {
