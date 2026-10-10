@@ -1218,6 +1218,12 @@ Code/frontend checks (both dev and testing)
   ci        <name> -- <args...>
   grunt     <name> -- <args...>
 
+Detached jobs (long commands that outlive this session)
+  job start <moodle-command> [args...]   run it detached, print its job id
+  job list                               jobs of this context with their status
+  job status <id>                        status, exit code, duration, log tail
+  job log <id>                           the full log
+
 Meta
   init | selfupdate | availablehost
 
@@ -1462,6 +1468,44 @@ in use by any active instance.
 Reads from predefined-moodle-host.hst and cross-references with active Docker
 containers to find an available hostname, namespaced by the active context:
 moodle-<context>-<name>.test (use --docker-context to ask for another machine).
+EOF
+}
+
+usage_job() {
+    cat <<'EOF'
+Usage: moodle job start <moodle-command> [args...]
+       moodle job list
+       moodle job status <id> [--tail <n>]
+       moodle job log <id>
+
+Run a moodle command detached from this session, so a long one (a test suite, a
+full 'up') survives the terminal closing - and the ssh connection, for a remote
+context - and can be looked at afterwards.
+
+  start    launch '<moodle-command> [args...]' detached and print its id.
+           With --docker-context the job runs on the machine that owns that
+           context, and its registry is that machine's.
+  list     the jobs of this context: id, status, context, start, duration, command
+  status   one job: status, exit code, duration, and for a running job the tail
+           of its log. The exit code of 'status' itself is always 0: read the
+           one it reports.
+  log      the whole log, as it was written while the job ran.
+
+Status: running | done | failed. 'failed' also covers a job whose runner
+disappeared without recording an exit code (killed, or machine rebooted).
+
+The registry lives outside this repo, in $HOME/.moodle-jobs on the machine that
+owns the context (a re-provisioning rsync of this checkout must not delete it):
+  <id>.env  metadata     <id>.log  output     <id>.rc  outcome
+Jobs are detached with a systemd transient unit
+(systemd-run --unit=moodle-job-<id> --collect) where systemd is available and
+usable, otherwise with nohup and a recorded pid; the fallback is announced.
+
+Examples:
+  moodle job start test learnflow-1 theme/learnflow
+  moodle --docker-context z420 job start test learnflow-1 theme/learnflow
+  moodle job status 20261010-154512-a1b2 --tail 40
+  moodle job list
 EOF
 }
 
@@ -2464,6 +2508,447 @@ cmd__ctxenv() {
     echo "HOST=$host"
     echo "URL=$url"
     echo "UNATTENDED=${MOODLE_UNATTENDED:-0}"
+}
+
+# --- Detached jobs ---
+#
+# A *job* is a moodle command started detached from the session that launches
+# it, so that a long run (a test suite, a full 'up') outlives the terminal - and
+# the ssh connection that carried it to a remote context - and can be looked at
+# later: is it still running, how did it end, what did it print.
+#
+# The registry lives *outside* this repo, in $HOME/.moodle-jobs on the machine
+# that owns the context, one set of files per job:
+#
+#   <id>.env   metadata: command line, context, start time, runner
+#   <id>.log   output, appended *while* the command runs
+#   <id>.rc    outcome: done/failed, exit code, end time (written when it ends)
+#   <id>.sh    the detached runner itself, kept so a job can be replayed by hand
+#   <id>.pid   pid of the runner (nohup fallback only)
+#
+# Outside the repo on purpose: the copy of this checkout on a remote target is
+# rewritten by the provisioning rsync, which would delete the registry with it.
+# And because the registry belongs to the machine, so does the job:
+# 'moodle --docker-context z420 job list' lists z420's jobs, not this machine's.
+#
+# Status is never guessed: <id>.rc is written by the runner when the command
+# ends, and a job without it is 'running' only while its runner is still alive.
+
+# Directory holding the registry of the machine that runs the job. $HOME, not
+# the repo; MOODLE_JOBS_DIR overrides it (tests).
+job_home() {
+    echo "${MOODLE_JOBS_DIR:-$HOME/.moodle-jobs}"
+}
+
+# New job id: sortable timestamp plus a random suffix, so that two jobs started
+# in the same second never collide (and 'job list' is chronological).
+job_id_new() {
+    echo "$(date '+%Y%m%d-%H%M%S')-$(printf '%04x' "$RANDOM")"
+}
+
+# Human-readable duration from a number of seconds.
+job_duration() {
+    local s="${1:-}"
+    case "$s" in
+    '' | *[!0-9]*) echo "-" ;;
+    *)
+        if [ "$s" -lt 60 ]; then
+            echo "${s}s"
+        elif [ "$s" -lt 3600 ]; then
+            echo "$((s / 60))m $((s % 60))s"
+        elif [ "$s" -lt 86400 ]; then
+            echo "$((s / 3600))h $((s % 3600 / 60))m"
+        else
+            echo "$((s / 86400))d $((s % 86400 / 3600))h"
+        fi
+        ;;
+    esac
+}
+
+# Loads job <id> into the JOB_* variables: metadata first, then the outcome
+# fragment when there is one. Returns 1 when the job is not in the registry.
+# Both files are written by this script with %q quoting, so sourcing them
+# restores the values verbatim, whatever they contain.
+job_load() {
+    local id="$1" home
+    home="$(job_home)"
+    JOB_ID=""
+    JOB_STATUS=""
+    JOB_EXIT=""
+    JOB_FINISHED=""
+    JOB_COMMAND=""
+    JOB_CMDLINE=""
+    JOB_CONTEXT=""
+    JOB_STARTED=""
+    JOB_STARTED_HUMAN=""
+    JOB_MODE=""
+    JOB_UNIT=""
+    JOB_PID=""
+    JOB_LOG=""
+    JOB_ROOT=""
+    [ -f "$home/$id.env" ] || return 1
+    . "$home/$id.env"
+    [ -f "$home/$id.rc" ] && . "$home/$id.rc"
+    JOB_ID="$id"
+    return 0
+}
+
+# True while the runner of the loaded job is still there. A collected systemd
+# unit is gone once it ended, so 'is-active' alone cannot tell 'running' from
+# 'ended with nothing recorded'; the pid of the nohup fallback is the second
+# signal, and the one that still works when a unit was never started.
+job_is_live() {
+    if [ -n "${JOB_UNIT:-}" ] && command_exists systemctl; then
+        systemctl is-active --quiet "$JOB_UNIT" 2>/dev/null && return 0
+    fi
+    if [ -n "${JOB_PID:-}" ]; then
+        kill -0 "$JOB_PID" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+# Elapsed seconds of the loaded job: up to its end when it is over, up to now
+# while it runs.
+job_elapsed() {
+    local from="${JOB_STARTED:-}" to="${JOB_FINISHED:-}"
+    case "$from" in
+    '' | *[!0-9]*) echo "-"; return 0 ;;
+    esac
+    case "$to" in
+    '' | *[!0-9]*) to="$(date +%s)" ;;
+    esac
+    echo "$((to - from))"
+}
+
+# Effective status of the loaded job: the outcome file once the command ended,
+# 'running' while the runner is alive, and 'failed' when the runner is gone
+# without having recorded anything (killed, or machine rebooted). Reporting
+# 'running' forever would be worse than an imprecise failure.
+job_effective_status() {
+    case "${JOB_STATUS:-}" in
+    done | failed) echo "$JOB_STATUS" ;;
+    *)
+        if job_is_live; then echo running; else echo failed; fi
+        ;;
+    esac
+}
+
+# Starts the runner detached from this session, filling JOB_DETACH_MODE and
+# JOB_DETACH_UNIT (systemd) or JOB_DETACH_PID (nohup). Never fails: a machine
+# without systemd is a normal case, and it is reported instead of being an error.
+job_detach() {
+    local wrapper="$1" id="$2" log="$3" home out rc
+    home="$(job_home)"
+    local unit="moodle-job-$id" user group
+    user="$(id -un)"
+    group="$(id -gn)"
+    JOB_DETACH_MODE=""
+    JOB_DETACH_UNIT=""
+    JOB_DETACH_PID=""
+
+    if command_exists systemd-run && command_exists systemctl; then
+        # A transient unit of the *system* manager: it outlives the ssh session
+        # and the shell that asked for it, and 'systemctl is-active' stays an
+        # independent status check. Default type on purpose (no Type=oneshot):
+        # the unit is 'active' exactly while the command runs.
+        # sudo is the normal way in: a non-interactive ssh session has no polkit
+        # agent, so a plain 'systemd-run' there dies with "Interactive
+        # authentication required". The unit runs as this user, so the files the
+        # command creates stay theirs.
+        if command_exists sudo && sudo -n true 2>/dev/null; then
+            out="$(sudo -n systemd-run --unit="$unit" --collect --quiet \
+                --property="User=$user" --property="Group=$group" \
+                -- /bin/bash "$wrapper" 2>&1)"
+            rc=$?
+        else
+            out="$(systemd-run --unit="$unit" --collect --quiet \
+                --property="User=$user" --property="Group=$group" \
+                -- /bin/bash "$wrapper" 2>&1)"
+            rc=$?
+        fi
+        if [ "$rc" -eq 0 ]; then
+            JOB_DETACH_MODE="systemd"
+            JOB_DETACH_UNIT="$unit"
+            return 0
+        fi
+        echo "systemd-run could not start the unit ($(printf '%s' "$out" | tail -n1)); falling back to nohup." >&2
+    else
+        echo "No systemd-run/systemctl here: falling back to nohup (the pid is recorded instead of a unit)." >&2
+    fi
+
+    # Fallback: nohup, stdin from /dev/null and both streams in the log, so the
+    # process is off the session (no terminal, immune to the SIGHUP that closes
+    # an ssh session) and this shell does not wait for it.
+    nohup /bin/bash "$wrapper" </dev/null >>"$log" 2>&1 &
+    JOB_DETACH_MODE="nohup"
+    JOB_DETACH_PID="$!"
+    echo "$JOB_DETACH_PID" >"$home/$id.pid"
+}
+
+# moodle job start <moodle-command> [args...]
+cmd_job_start() {
+    if [ $# -lt 1 ]; then
+        echo "Error: 'moodle job start' wants a moodle command to run." >&2
+        echo "Usage: moodle job start <moodle-command> [args...]   (see: moodle job -h)" >&2
+        exit 1
+    fi
+    case "$1" in
+    -h | --help)
+        usage_job
+        exit 0
+        ;;
+    esac
+
+    local command="$1"
+    shift
+
+    local home id env_file log rc_file wrapper
+    home="$(job_home)"
+    mkdir -p "$home" || die "Cannot create the job registry directory: $home"
+    id="$(job_id_new)"
+    while [ -e "$home/$id.env" ]; do id="$(job_id_new)"; done
+    env_file="$home/$id.env"
+    log="$home/$id.log"
+    rc_file="$home/$id.rc"
+    wrapper="$home/$id.sh"
+
+    # Full command line, recorded so the registry reads on its own even when the
+    # shell that started the job is long gone.
+    local cmdline="./run $command" arg
+    for arg in "$@"; do cmdline="$cmdline $arg"; done
+
+    # The runner. %q quoting keeps arguments with spaces or quotes intact, and
+    # the log is opened in append mode: 'moodle job status' on a job that is
+    # still running must show the tail of what it has printed so far.
+    {
+        echo '#!/bin/bash'
+        echo "# Detached runner for moodle job $id, written by 'moodle job start'."
+        echo '# It streams the output into the job log while the command runs, and leaves'
+        echo '# the outcome (<id>.rc) behind when it ends, whatever ends it.'
+        echo '# Kept next to the job: replay it by hand with  bash <id>.sh'
+        printf 'JOB_ID=%q\n' "$id"
+        printf 'JOB_HOME=%q\n' "$home"
+        printf 'JOB_LOG=%q\n' "$log"
+        printf 'JOB_RC=%q\n' "$rc_file"
+        printf 'JOB_ROOT=%q\n' "$ROOT"
+        printf 'JOB_CMDLINE=%q\n' "$cmdline"
+        printf 'export HOME=%q\n' "$HOME"
+        printf 'export PATH=%q\n' "$PATH"
+        printf 'export MOODLE_CONTEXT=%q\n' "$MOODLE_CONTEXT"
+        echo 'export MOODLE_UNATTENDED=1'
+        cat <<'JOB_RUNNER'
+cd "$JOB_ROOT" || exit 1
+
+# A single way out for every way this can end (the command's status, a failed
+# cd, a signal bash handles): the outcome file is written, so a job never keeps
+# reporting 'running' after its runner is gone.
+finish() {
+    local rc="$1"
+    {
+        if [ "$rc" -eq 0 ]; then
+            echo "JOB_STATUS=done"
+        else
+            echo "JOB_STATUS=failed"
+        fi
+        echo "JOB_EXIT=$rc"
+        echo "JOB_FINISHED=$(date +%s)"
+    } >"$JOB_RC"
+    echo "" >>"$JOB_LOG"
+    echo "=== exit $rc at $(date '+%Y-%m-%d %H:%M:%S %z') ===" >>"$JOB_LOG"
+}
+trap 'finish $?' EXIT
+
+# The header lands in the log first, so 'moodle job log' says what ran and when
+# even when the command itself prints nothing.
+{
+    echo "=== moodle job $JOB_ID ==="
+    echo "command:  $JOB_CMDLINE"
+    echo "context:  $MOODLE_CONTEXT"
+    echo "started:  $(date '+%Y-%m-%d %H:%M:%S %z')"
+    echo ""
+} >>"$JOB_LOG" 2>&1
+
+JOB_RUNNER
+        printf '"$JOB_ROOT/run"'
+        printf ' %q' "$command" "$@"
+        printf ' >>"$JOB_LOG" 2>&1\n'
+        cat <<'JOB_RUNNER2'
+exit $?
+JOB_RUNNER2
+    } >"$wrapper"
+    chmod +x "$wrapper" 2>/dev/null || true
+
+    local started
+    started="$(date +%s)"
+
+    job_detach "$wrapper" "$id" "$log"
+
+    {
+        printf 'JOB_ID=%q\n' "$id"
+        printf 'JOB_COMMAND=%q\n' "$command"
+        printf 'JOB_CMDLINE=%q\n' "$cmdline"
+        printf 'JOB_CONTEXT=%q\n' "$MOODLE_CONTEXT"
+        printf 'JOB_STARTED=%q\n' "$started"
+        printf 'JOB_STARTED_HUMAN=%q\n' "$(format_date "$started")"
+        printf 'JOB_MODE=%q\n' "$JOB_DETACH_MODE"
+        printf 'JOB_UNIT=%q\n' "$JOB_DETACH_UNIT"
+        printf 'JOB_PID=%q\n' "$JOB_DETACH_PID"
+        printf 'JOB_LOG=%q\n' "$log"
+        printf 'JOB_ROOT=%q\n' "$ROOT"
+    } >"$env_file"
+
+    # From another machine the registry of a remote context is reached with the
+    # global flag, so say it here rather than leaving the user to guess.
+    local check="moodle job status $id"
+    if [ "$(ctx_ip "$MOODLE_CONTEXT")" != "127.0.0.1" ]; then
+        check="moodle --docker-context $MOODLE_CONTEXT job status $id"
+    fi
+
+    echo "Job started: $id"
+    echo "Command:     $cmdline"
+    echo "Context:     $MOODLE_CONTEXT"
+    echo "Runner:      ${JOB_DETACH_MODE} ${JOB_DETACH_UNIT}${JOB_DETACH_PID}"
+    echo "Registry:    $home"
+    echo "Log:         $log"
+    echo "Check:       $check"
+    echo "             moodle job log $id   (whole log)"
+}
+
+# moodle job list
+cmd_job_list() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -h | --help)
+            usage_job
+            exit 0
+            ;;
+        *)
+            die "Unknown option for 'job list': $1 (see: moodle job -h)"
+            ;;
+        esac
+    done
+
+    local home
+    home="$(job_home)"
+    # Ids start with a timestamp, so the glob is already in chronological order
+    # and walking it backwards gives the newest job first.
+    local files=("$home"/*.env)
+    if [ ! -e "${files[0]}" ]; then
+        echo "No jobs on this context ($MOODLE_CONTEXT). Registry: $home"
+        return 0
+    fi
+
+    printf '%-21s %-8s %-8s %-22s %-10s %s\n' ID STATUS CONTEXT STARTED DURATION COMMAND
+    local i id status
+    for ((i = ${#files[@]} - 1; i >= 0; i--)); do
+        id="$(basename "${files[$i]}" .env)"
+        job_load "$id" || continue
+        status="$(job_effective_status)"
+        printf '%-21s %-8s %-8s %-22s %-10s %s\n' \
+            "$JOB_ID" "$status" "$JOB_CONTEXT" "${JOB_STARTED_HUMAN:-$(format_date "$JOB_STARTED")}" \
+            "$(job_duration "$(job_elapsed)")" "$JOB_CMDLINE"
+    done
+}
+
+# moodle job status <id> [--tail <n>]
+cmd_job_status() {
+    local id="" tail_lines=20
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -h | --help)
+            usage_job
+            exit 0
+            ;;
+        -n | --tail)
+            [ -n "${2:-}" ] || die "Option --tail needs a number of lines."
+            tail_lines="$2"
+            shift 2
+            ;;
+        --tail=*)
+            tail_lines="${1#--tail=}"
+            shift
+            ;;
+        -*)
+            die "Unknown option for 'job status': $1 (see: moodle job -h)"
+            ;;
+        *)
+            id="$1"
+            shift
+            ;;
+        esac
+    done
+    [ -n "$id" ] || die "Usage: moodle job status <id> [--tail <n>] (see: moodle job list)"
+    job_load "$id" || die "Unknown job: '$id' (registry: $(job_home); see: moodle job list)"
+
+    local status
+    status="$(job_effective_status)"
+
+    printf '%-10s %s\n' "Job" "$JOB_ID"
+    printf '%-10s %s\n' "Status" "$status"
+    printf '%-10s %s\n' "Command" "$JOB_CMDLINE"
+    printf '%-10s %s\n' "Context" "$JOB_CONTEXT"
+    printf '%-10s %s\n' "Started" "${JOB_STARTED_HUMAN:-$(format_date "$JOB_STARTED")}"
+    printf '%-10s %s\n' "Duration" "$(job_duration "$(job_elapsed)")"
+    printf '%-10s %s\n' "Exit code" "${JOB_EXIT:--}"
+    printf '%-10s %s\n' "Runner" "${JOB_MODE} ${JOB_UNIT}${JOB_PID}"
+    printf '%-10s %s\n' "Log" "$JOB_LOG"
+    if [ "$status" = failed ] && [ -z "${JOB_EXIT:-}" ]; then
+        echo "           (the runner disappeared without recording an exit code: killed, or the machine rebooted)"
+    fi
+
+    # A job that is still running has no other way to be watched: without the
+    # tail, 'status' would say nothing about what it is doing right now.
+    if [ "$status" = running ]; then
+        echo ""
+        echo "--- last $tail_lines lines of $JOB_LOG ('moodle job log $JOB_ID' for the whole log) ---"
+        tail -n "$tail_lines" "$JOB_LOG" 2>/dev/null || true
+    fi
+}
+
+# moodle job log <id>
+cmd_job_log() {
+    local id="${1:-}"
+    case "$id" in
+    -h | --help)
+        usage_job
+        exit 0
+        ;;
+    esac
+    [ -n "$id" ] || die "Usage: moodle job log <id> (see: moodle job list)"
+    job_load "$id" || die "Unknown job: '$id' (registry: $(job_home); see: moodle job list)"
+    [ -f "$JOB_LOG" ] || die "Job '$id' has no log yet ($JOB_LOG)."
+    cat "$JOB_LOG"
+}
+
+# moodle job <start|list|status|log>
+cmd_job() {
+    local sub="${1:-}"
+    case "$sub" in
+    start | ls)
+        [ "$sub" = "ls" ] && echo "Note: 'job ls' is 'job list'." >&2
+        shift
+        cmd_job_start "$@"
+        ;;
+    list)
+        shift
+        cmd_job_list "$@"
+        ;;
+    status)
+        shift
+        cmd_job_status "$@"
+        ;;
+    log)
+        shift
+        cmd_job_log "$@"
+        ;;
+    '')
+        usage_job
+        exit 1
+        ;;
+    *)
+        die "Unknown job subcommand: '$sub'. See: moodle job -h"
+        ;;
+    esac
 }
 
 cmd_ref() {
