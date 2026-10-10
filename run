@@ -2484,6 +2484,107 @@ ctx_validate() {
     if ! ctx_is_remote "$MOODLE_CONTEXT"; then
         return 0
     fi
+
+    local target root local_hash remote_hash
+    target="$(ctx_field "$MOODLE_CONTEXT" ssh-target)"
+    root="$(ctx_root "$MOODLE_CONTEXT")"
+    [ -n "$target" ] || die "Docker context '$MOODLE_CONTEXT' has no ssh target in $CONTEXTS_FILE."
+    [ -n "$root" ] || die "Docker context '$MOODLE_CONTEXT' has no remote-root in $CONTEXTS_FILE, so commands cannot be delegated: add the absolute path of the Moodle_versions copy on that machine."
+
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" true 2>/dev/null; then
+        die "Cannot reach docker context '$MOODLE_CONTEXT' ($target) over SSH.
+Check the SSH key, the target's authorized_keys and the IP address; test it with:
+  ssh -o BatchMode=yes $target true"
+    fi
+
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" "test -x $(ctx_shell_quote "$root/run")" 2>/dev/null; then
+        die "No executable run script at $root/run on $target (context '$MOODLE_CONTEXT').
+On that machine: git clone <this repo> && cd Moodle_versions && ./run init"
+    fi
+
+    # Non-blocking: the remote machine executes its own copy of this script.
+    local_hash="$(file_sha256 "$ROOT/run")"
+    remote_hash="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" \
+        "if command -v sha256sum >/dev/null 2>&1; then sha256sum $(ctx_shell_quote "$root/run") | cut -d' ' -f1; else shasum -a 256 $(ctx_shell_quote "$root/run") | cut -d' ' -f1; fi" \
+        2>/dev/null | tr -d '\r')"
+    if [ -n "$local_hash" ] && [ -n "$remote_hash" ] && [ "$local_hash" != "$remote_hash" ]; then
+        echo "Warning: the run script differs between this machine ($local_hash) and $target ($remote_hash)." >&2
+        echo "         The remote machine runs its own copy: update it there (git pull, or ./run selfupdate)." >&2
+    fi
+
+    echo "[context: $MOODLE_CONTEXT -> $target:$root]" >&2
+}
+
+# SHA-256 of a local file, with whichever tool is available (sha256sum on Linux,
+# shasum on macOS).
+file_sha256() {
+    if command_exists sha256sum; then
+        sha256sum "$1" | awk '{ print $1 }'
+    elif command_exists shasum; then
+        shasum -a 256 "$1" | awk '{ print $1 }'
+    elif command_exists openssl; then
+        openssl dgst -sha256 "$1" | awk '{ print $NF }'
+    fi
+}
+
+# URL of an instance as resolved on the machine that owns the context. A remote
+# 'up' needs it here, to open the browser on the machine the user sits at.
+ctx_instance_url() {
+    local name="$1"
+    if ! ctx_is_remote "$MOODLE_CONTEXT"; then
+        instance_url "$name"
+        return 0
+    fi
+    ssh -o BatchMode=yes "$(ctx_field "$MOODLE_CONTEXT" ssh-target)" \
+        "cd $(ctx_shell_quote "$(ctx_root "$MOODLE_CONTEXT")") && MOODLE_CONTEXT=$(ctx_shell_quote "$MOODLE_CONTEXT") MOODLE_UNATTENDED=1 ./run _ctxenv $(ctx_shell_quote "$name")" \
+        2>/dev/null | awk -F= '$1 == "URL" { sub(/^URL=/, ""); print; exit }'
+}
+
+# The single point where a command is handed to the machine that owns the
+# context.
+#
+# Local context: the command runs here, exactly as before.
+# Remote context: the whole command is delegated over SSH, so the remote machine
+# drives its own Docker daemon with its own local paths. Deliberately NOT
+# DOCKER_HOST=ssh:// and NOT a docker context: moodle-docker bind-mounts host
+# paths (MOODLE_DOCKER_WWWROOT, the wrapper's ASSETDIR, ../moodle-cs.xml) that
+# only exist on the machine running the daemon, and a remote daemon would
+# silently create empty directories in their place. Replacing this one function
+# is enough to switch to that mechanism, should it ever be needed.
+context_exec() {
+    local command="$1"
+    shift
+
+    if ! ctx_is_remote "$MOODLE_CONTEXT"; then
+        "cmd_$command" "$@"
+        return $?
+    fi
+
+    local target root quoted="" arg rc
+    target="$(ctx_field "$MOODLE_CONTEXT" ssh-target)"
+    root="$(ctx_root "$MOODLE_CONTEXT")"
+    for arg in "$@"; do
+        quoted="$quoted $(ctx_shell_quote "$arg")"
+    done
+
+    # No -t: output stays plain and capturable, and the exit status comes back
+    # untouched. MOODLE_UNATTENDED on the remote side keeps it from opening
+    # browsers and from failing over its own /etc/hosts.
+    ssh -o BatchMode=yes "$target" \
+        "cd $(ctx_shell_quote "$root") && MOODLE_CONTEXT=$(ctx_shell_quote "$MOODLE_CONTEXT") MOODLE_UNATTENDED=1 ./run $(ctx_shell_quote "$command")$quoted"
+    rc=$?
+
+    # The hosts entry and the browser belong to the machine the user is sitting
+    # at: the remote side cannot write this machine's Gas Mask.
+    if [ "$command" = "up" ] && [ "$rc" -eq 0 ] && [ $# -ge 1 ]; then
+        local url
+        ensure_host "$(instance_host "$1")"
+        url="$(ctx_instance_url "$1")"
+        [ -n "$url" ] || url="http://$(instance_host "$1")"
+        open_moodle "$url"
+    fi
+
+    return "$rc"
 }
 
 
@@ -2533,7 +2634,9 @@ main() {
 
     ctx_validate
 
-    "cmd_$COMMAND" "$@"
+    # Every command goes through context_exec: it runs here for the local
+    # context and is delegated over SSH for a remote one.
+    context_exec "$COMMAND" "$@"
 }
 
 main "$@"
