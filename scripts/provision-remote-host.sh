@@ -429,6 +429,7 @@ step_rsync_repo() {
             --exclude '.tools/' \
             --exclude '.DS_Store' \
             --exclude 'contexts.conf' \
+            --exclude 'devices.conf' \
             -e "$RSYNC_SSH" \
             "$REPO_ROOT/" "$TARGET:$REMOTE_ROOT/"; then
         die "rsync failed.

@@ -1273,6 +1273,10 @@ Detached jobs (long commands that outlive this session)
   job status <id>                        status, exit code, duration, log tail
   job log <id>                           the full log
 
+Matrices (one suite, several simulated environments)
+  matrix run <name> <plugin...> [--cells <file>]   one detached run per cell
+  matrix status [<run-id>]                         cells, device, state, outcome
+
 Meta
   init | selfupdate | availablehost
 
@@ -3292,6 +3296,569 @@ cmd_job() {
     esac
 }
 
+# --- Matrix runner: one suite, several simulated environments ---------------
+#
+# A *cell* is one environment the suite runs under: a browser, optionally a user
+# agent and a viewport, and optionally a *device* from the pool.
+#
+# A *device* is one WebDriver endpoint. ChromeDriver accepts a single session per
+# device: a second connection while one is open comes back with "Device
+# emulator-5554 is already in use", so the pool belongs to the configuration and
+# a cell takes a lock on the device it needs and waits for it, instead of two
+# cells fighting over one emulator or, worse, one of them quietly driving the
+# wrong browser. Desktop endpoints do not have that limit, but the pool models
+# the limit anyway: what a device can do is a property of the device.
+#
+# Cells on the same instance are serialised as well (lock 'instance:<name>').
+# They share the instance's generated Behat configuration and its single Behat
+# test site, so overlapping two of them on one instance would be a silently
+# wrong run. Cells with no device run on the instance's own selenium, exactly
+# like 'moodle test'.
+#
+# Both files are plain text, one record per line, '#' comments, fields separated
+# by '|', so nothing beyond bash and the docker CLI is needed to read them.
+
+MATRIX_CELLS_FILE=""
+MATRIX_DEVICES_FILE=""
+
+matrix_cells_path() {
+    if [ -n "$MATRIX_CELLS_FILE" ]; then
+        echo "$MATRIX_CELLS_FILE"
+    else
+        echo "$ROOT/cells.conf"
+    fi
+}
+
+matrix_devices_path() {
+    if [ -n "$MATRIX_DEVICES_FILE" ]; then
+        echo "$MATRIX_DEVICES_FILE"
+    else
+        echo "$ROOT/devices.conf"
+    fi
+}
+
+matrix_registry() {
+    echo "$(matrix_home)/runs"
+}
+
+# Newest run id of this machine (ids start with a timestamp, so the glob is
+# already in chronological order).
+matrix_latest_run() {
+    local base d last=""
+    base="$(matrix_registry)"
+    [ -d "$base" ] || return 0
+    for d in "$base"/*/; do
+        [ -d "$d" ] || continue
+        last="$(basename "$d")"
+    done
+    printf '%s' "$last"
+}
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+# first_field <record>: the first '|' separated field, trimmed. That field is
+# the name of the cell / device, which has no 'key=' prefix.
+first_field() {
+    local -a parts=()
+    local IFS='|'
+    read -ra parts <<<"$1" || true
+    trim "${parts[0]}"
+}
+
+# field_of <record> <key>: the value of 'key=...' in a '|' separated record.
+# Returns 1 when the key is absent (so a caller can tell absent from empty).
+field_of() {
+    local -a parts=()
+    local IFS='|' f
+    read -ra parts <<<"$1" || true
+    for f in "${parts[@]}"; do
+        f="$(trim "$f")"
+        case "$f" in
+        "$2"=*) printf '%s' "${f#*=}"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+device_class() {
+    case "$1" in
+    android* | mobile*) echo mobile ;;
+    desktop*) echo desktop ;;
+    *) echo "" ;;
+    esac
+}
+
+# Loads the device pool into parallel arrays. Parallel arrays and not an
+# associative one: the Mac's bash 3.2 has none, and the pool is tiny.
+devices_load() {
+    local file line
+    file="$(matrix_devices_path)"
+    DEV_NAMES=()
+    DEV_TYPES=()
+    DEV_BROWSERS=()
+    DEV_ENDPOINTS=()
+    DEV_NOTES=()
+    [ -f "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in '' | '#'*) continue ;; esac
+        local dname dtype dbrowser dendpoint dnote
+        dname="$(first_field "$line")"
+        [ -n "$dname" ] || continue
+        dtype="$(field_of "$line" type || true)"
+        dbrowser="$(field_of "$line" browser || true)"
+        dendpoint="$(field_of "$line" endpoint || true)"
+        dnote="$(field_of "$line" note || true)"
+        DEV_NAMES+=("$dname")
+        DEV_TYPES+=("$dtype")
+        DEV_BROWSERS+=("$dbrowser")
+        DEV_ENDPOINTS+=("$dendpoint")
+        DEV_NOTES+=("$dnote")
+    done <"$file"
+    return 0
+}
+
+# device_index <name>: index of a device in the loaded pool, or 1.
+device_index() {
+    local i
+    [ ${#DEV_NAMES[@]} -gt 0 ] || return 1
+    for i in $(seq 0 $((${#DEV_NAMES[@]} - 1))); do
+        if [ "${DEV_NAMES[$i]}" = "$1" ]; then
+            printf '%s' "$i"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Expands the cells file into the CELL_* arrays. Everything is validated here,
+# before a single job starts, so a typo in the file is a message and not a cell
+# that quietly ran under another environment.
+cells_expand() {
+    local file line
+    file="$(matrix_cells_path)"
+    CELL_IDS=()
+    CELL_DEVICES=()
+    CELL_BROWSERS=()
+    CELL_UAS=()
+    CELL_VIEWPORTS=()
+    CELL_CLASSES=()
+    CELL_ENDPOINTS=()
+    CELL_EXTRAS=()
+    [ -f "$file" ] || die "No cells file at $file (see: moodle matrix -h)."
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in '' | '#'*) continue ;; esac
+        local id browser ua viewport device extra cls idx
+        id="$(first_field "$line")"
+        [ -n "$id" ] ||
+            die "A line of $file has no cell name: [$line]."
+        browser="$(field_of "$line" browser || true)"
+        ua="$(field_of "$line" ua || true)"
+        viewport="$(field_of "$line" viewport || true)"
+        device="$(field_of "$line" device || true)"
+        extra="$(field_of "$line" extra || true)"
+
+        if [ -n "$viewport" ]; then
+            case "$viewport" in
+            *x*) ;;
+            *) die "Cell '$id': viewport=$viewport is not <width>x<height> (cells file: $file)." ;;
+            esac
+        fi
+
+        cls=""
+        idx=""
+        if [ -n "$device" ]; then
+            idx="$(device_index "$device")" ||
+                die "Cell '$id': no device '$device' in the pool ($(matrix_devices_path)).
+Add it there, or drop the 'device' field to use the instance's own selenium."
+            case "${DEV_TYPES[$idx]}" in
+            android* | desktop-*) ;;
+            *) die "Device '$device': type='${DEV_TYPES[$idx]}' is not one of android, desktop-chrome, desktop-firefox (pool: $(matrix_devices_path))." ;;
+            esac
+            [ -n "${DEV_BROWSERS[$idx]}" ] ||
+                die "Device '$device' has no browser= in the pool ($(matrix_devices_path))."
+            [ -n "${DEV_ENDPOINTS[$idx]}" ] ||
+                die "Device '$device' has no endpoint= in the pool ($(matrix_devices_path))."
+            cls="$(device_class "${DEV_TYPES[$idx]}")"
+            [ -n "$browser" ] || browser="${DEV_BROWSERS[$idx]}"
+        fi
+        [ -n "$browser" ] || browser="firefox"
+        case "$browser" in
+        firefox | chrome) ;;
+        *) die "Cell '$id': browser=$browser is neither firefox nor chrome (cells file: $file)." ;;
+        esac
+
+        CELL_IDS+=("$id")
+        CELL_DEVICES+=("$device")
+        CELL_BROWSERS+=("$browser")
+        CELL_UAS+=("$ua")
+        CELL_VIEWPORTS+=("$viewport")
+        CELL_CLASSES+=("$cls")
+        if [ -n "$idx" ]; then
+            CELL_ENDPOINTS+=("${DEV_ENDPOINTS[$idx]}")
+        else
+            CELL_ENDPOINTS+=("")
+        fi
+        CELL_EXTRAS+=("$extra")
+    done <"$file"
+
+    [ ${#CELL_IDS[@]} -gt 0 ] || die "The cells file $file has no cells (every line is blank or a comment)."
+}
+
+# cell_job_args <index>: fills CELL_JOB_ARGS with the arguments that reproduce
+# cell <index> for 'moodle test'. Values are carried as separate array elements
+# the whole way, so a user agent with spaces in it stays one argument.
+cell_job_args() {
+    local i="$1" extra_args=()
+    CELL_JOB_ARGS=()
+    CELL_JOB_ARGS+=(--cell "${CELL_IDS[$i]}")
+    CELL_JOB_ARGS+=(--capability "browser=${CELL_BROWSERS[$i]}")
+    [ -n "${CELL_UAS[$i]}" ] && CELL_JOB_ARGS+=(--capability "ua=${CELL_UAS[$i]}")
+    [ -n "${CELL_VIEWPORTS[$i]}" ] && CELL_JOB_ARGS+=(--capability "viewport=${CELL_VIEWPORTS[$i]}")
+    [ -n "${CELL_CLASSES[$i]}" ] && CELL_JOB_ARGS+=(--capability "device=${CELL_CLASSES[$i]}")
+    [ -n "${CELL_ENDPOINTS[$i]}" ] && CELL_JOB_ARGS+=(--capability "endpoint=${CELL_ENDPOINTS[$i]}")
+    if [ -n "${CELL_EXTRAS[$i]}" ]; then
+        # 'extra' is a whitespace separated list of further 'moodle test'
+        # arguments (another plugin, another option). read -a splits it without
+        # globbing anything.
+        read -ra extra_args <<<"${CELL_EXTRAS[$i]}"
+        [ ${#extra_args[@]} -gt 0 ] && CELL_JOB_ARGS+=("${extra_args[@]}")
+    fi
+    return 0
+}
+
+# moodle matrix run <name> <plugin>... [--cells <file>] [--devices <file>]
+cmd_matrix_run() {
+    local name="" cells_file="" devices_file=""
+    local plugins=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -h | --help)
+            usage_matrix
+            exit 0
+            ;;
+        --cells)
+            [ -n "${2:-}" ] || die "Option --cells needs a file."
+            cells_file="$2"
+            shift 2
+            ;;
+        --cells=*)
+            cells_file="${1#--cells=}"
+            shift
+            ;;
+        --devices)
+            [ -n "${2:-}" ] || die "Option --devices needs a file."
+            devices_file="$2"
+            shift 2
+            ;;
+        --devices=*)
+            devices_file="${1#--devices=}"
+            shift
+            ;;
+        -*)
+            die "Unknown option for 'matrix run': $1 (see: moodle matrix -h)"
+            ;;
+        *)
+            if [ -z "$name" ]; then
+                name="$1"
+            else
+                plugins+=("$1")
+            fi
+            shift
+            ;;
+        esac
+    done
+    [ -n "$name" ] || die "Usage: moodle matrix run <name> <plugin>... [--cells <file>] [--devices <file>]"
+    [ ${#plugins[@]} -gt 0 ] || die "Usage: moodle matrix run <name> <plugin>... -- no plugin given."
+
+    # Only overwrite the globals when the option was given, so a caller that
+    # already pointed them somewhere keeps them.
+    [ -n "$cells_file" ] && MATRIX_CELLS_FILE="$cells_file"
+    [ -n "$devices_file" ] && MATRIX_DEVICES_FILE="$devices_file"
+    read_config "$name"
+
+    # Validate the whole matrix before starting anything: an unknown device or a
+    # broken cells file must be a message now, not a run that half happened.
+    cells_expand
+    devices_load || true
+
+    local run_id run_dir
+    run_id="$(job_id_new)"
+    while [ -e "$(matrix_registry)/$run_id" ]; do run_id="$(job_id_new)"; done
+    run_dir="$(matrix_registry)/$run_id"
+    mkdir -p "$run_dir" || die "Cannot create the matrix registry $run_dir."
+    {
+        printf 'RUN_ID=%q\n' "$run_id"
+        printf 'RUN_INSTANCE=%q\n' "$name"
+        printf 'RUN_PLUGINS=%q\n' "$(printf '%s ' "${plugins[@]}")"
+        printf 'RUN_CONTEXT=%q\n' "$MOODLE_CONTEXT"
+        printf 'RUN_STARTED=%q\n' "$(date +%s)"
+        printf 'RUN_STARTED_HUMAN=%q\n' "$(format_date "$(date +%s)")"
+        printf 'RUN_CELLS_FILE=%q\n' "$(matrix_cells_path)"
+        printf 'RUN_DEVICES_FILE=%q\n' "$(matrix_devices_path)"
+    } >"$run_dir/run.env"
+
+    # Cell rows: id, device, browser, job id. Tab separated; a cell id, a device
+    # name and a job id never contain a tab.
+    : >"$run_dir/cells.tsv"
+
+    echo "Matrix run $run_id: ${#CELL_IDS[@]} cell(s) on instance '$name'"
+    echo "Cells:   $(matrix_cells_path)"
+    echo "Devices: $(matrix_devices_path)"
+    echo ""
+
+    local i id device browser job_args job_id job_out
+    for i in "${!CELL_IDS[@]}"; do
+        id="${CELL_IDS[$i]}"
+        device="${CELL_DEVICES[$i]}"
+        browser="${CELL_BROWSERS[$i]}"
+
+        # One job per cell, started detached, so a long matrix survives the
+        # terminal and the ssh session. The locks are what make the parallel
+        # launches safe: they queue instead of colliding.
+        job_args=(--lock "instance:$name")
+        [ -n "$device" ] && job_args+=(--lock "device:$device")
+        job_args+=(test "$name" "${plugins[@]}")
+        cell_job_args "$i"
+        job_args+=("${CELL_JOB_ARGS[@]}")
+
+        if ! job_out="$(cmd_job_start "${job_args[@]}")"; then
+            die "Could not start the job for cell '$id'."
+        fi
+        job_id="$(printf '%s\n' "$job_out" | awk '/^Job started:/ { print $3 }')"
+        [ -n "$job_id" ] || die "Could not read the job id of cell '$id' (got: $job_out)"
+        # '-' for "no device" and not an empty field: a tab is IFS whitespace, so
+        # 'read' collapses two tabs in a row and the row would shift by one.
+        printf '%s\t%s\t%s\t%s\n' "$id" "${device:--}" "$browser" "$job_id" >>"$run_dir/cells.tsv"
+        printf '  %-20s %-16s %-8s %s\n' "$id" "${device:--}" "$browser" "$job_id"
+    done
+
+    echo ""
+    echo "Every cell runs detached. Watch them with:"
+    if [ "$(ctx_ip "$MOODLE_CONTEXT")" != "127.0.0.1" ]; then
+        echo "  moodle --docker-context $MOODLE_CONTEXT matrix status $run_id"
+    else
+        echo "  moodle matrix status $run_id"
+    fi
+}
+
+# moodle matrix status [<run-id>] [--devices <file>]
+cmd_matrix_status() {
+    local run_id="" devices_file=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -h | --help)
+            usage_matrix
+            exit 0
+            ;;
+        --devices)
+            [ -n "${2:-}" ] || die "Option --devices needs a file."
+            devices_file="$2"
+            shift 2
+            ;;
+        --devices=*)
+            devices_file="${1#--devices=}"
+            shift
+            ;;
+        -*)
+            die "Unknown option for 'matrix status': $1 (see: moodle matrix -h)"
+            ;;
+        *)
+            run_id="$1"
+            shift
+            ;;
+        esac
+    done
+    [ -n "$devices_file" ] && MATRIX_DEVICES_FILE="$devices_file"
+
+    [ -n "$run_id" ] || run_id="$(matrix_latest_run)"
+    [ -n "$run_id" ] ||
+        die "No matrix run recorded on this context ($MOODLE_CONTEXT). Registry: $(matrix_registry)"
+    local run_dir
+    run_dir="$(matrix_registry)/$run_id"
+    [ -d "$run_dir" ] ||
+        die "Unknown matrix run: '$run_id' (registry: $(matrix_registry); see: moodle job list)"
+
+    RUN_ID=""
+    RUN_INSTANCE=""
+    RUN_PLUGINS=""
+    RUN_CONTEXT=""
+    RUN_STARTED=""
+    RUN_STARTED_HUMAN=""
+    RUN_CELLS_FILE=""
+    RUN_DEVICES_FILE=""
+    [ -f "$run_dir/run.env" ] && . "$run_dir/run.env"
+
+    printf '%-10s %s\n' "Run" "${RUN_ID:-$run_id}"
+    printf '%-10s %s\n' "Instance" "${RUN_INSTANCE:--}"
+    printf '%-10s %s\n' "Plugins" "${RUN_PLUGINS:--}"
+    printf '%-10s %s\n' "Context" "${RUN_CONTEXT:--}"
+    printf '%-10s %s\n' "Started" "${RUN_STARTED_HUMAN:--}"
+    printf '%-10s %s\n' "Cells file" "${RUN_CELLS_FILE:--}"
+    printf '%-10s %s\n' "Devices" "${RUN_DEVICES_FILE:--}"
+    echo ""
+
+    printf '%-22s %-16s %-8s %-8s %-8s %-10s %s\n' CELL DEVICE BROWSER STATE OUTCOME DURATION JOB
+    local id device browser job_id state outcome dur
+    while IFS="$(printf '\t')" read -r id device browser job_id; do
+        [ -n "$id" ] || continue
+        if job_load "$job_id"; then
+            state="$(job_effective_status)"
+            dur="$(job_duration "$(job_elapsed)")"
+            case "$state" in
+            done) outcome="exit ${JOB_EXIT:-0}" ;;
+            failed) outcome="exit ${JOB_EXIT:--}" ;;
+            *) outcome="-" ;;
+            esac
+            [ "$state" = failed ] && [ -z "${JOB_EXIT:-}" ] && outcome="no exit code"
+        else
+            state="missing"
+            outcome="job not in the registry"
+            dur="-"
+        fi
+        printf '%-22s %-16s %-8s %-8s %-8s %-10s %s\n' \
+            "$id" "${device:--}" "${browser:--}" "$state" "$outcome" "$dur" "$job_id"
+    done <"$run_dir/cells.tsv"
+
+    # The pool, with what is busy right now. This is what tells two Android cells
+    # apart: one emulator, one session, so one of them is waiting on a lock.
+    echo ""
+    echo "Device pool ($(matrix_devices_path)):"
+    if ! devices_load || [ ${#DEV_NAMES[@]} -eq 0 ]; then
+        echo "  (empty: no devices configured on this machine)"
+        return 0
+    fi
+    printf '  %-18s %-16s %-8s %-38s %s\n' NAME TYPE BROWSER ENDPOINT STATE
+    local i lock
+    for i in "${!DEV_NAMES[@]}"; do
+        lock="$(lock_dir "device:${DEV_NAMES[$i]}")"
+        if [ -d "$lock" ]; then
+            state="busy"
+        else
+            state="free"
+        fi
+        printf '  %-18s %-16s %-8s %-38s %s\n' \
+            "${DEV_NAMES[$i]}" "${DEV_TYPES[$i]}" "${DEV_BROWSERS[$i]}" \
+            "${DEV_ENDPOINTS[$i]}" "$state"
+    done
+}
+
+# moodle matrix cells [--cells <file>] [--devices <file>]
+cmd_matrix_cells() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -h | --help)
+            usage_matrix
+            exit 0
+            ;;
+        --cells)
+            [ -n "${2:-}" ] || die "Option --cells needs a file."
+            MATRIX_CELLS_FILE="$2"
+            shift 2
+            ;;
+        --cells=*)
+            MATRIX_CELLS_FILE="${1#--cells=}"
+            shift
+            ;;
+        --devices)
+            [ -n "${2:-}" ] || die "Option --devices needs a file."
+            MATRIX_DEVICES_FILE="$2"
+            shift 2
+            ;;
+        --devices=*)
+            MATRIX_DEVICES_FILE="${1#--devices=}"
+            shift
+            ;;
+        *)
+            die "Unknown option for 'matrix cells': $1 (see: moodle matrix -h)"
+            ;;
+        esac
+    done
+    devices_load || true
+    cells_expand
+    printf 'Cells file: %s\n' "$(matrix_cells_path)"
+    printf '%-22s %-16s %-8s %s\n' CELL DEVICE BROWSER "MOODLE TEST ARGUMENTS"
+    local i
+    for i in "${!CELL_IDS[@]}"; do
+        cell_job_args "$i"
+        printf '%-22s %-16s %-8s %s\n' \
+            "${CELL_IDS[$i]}" "${CELL_DEVICES[$i]:--}" "${CELL_BROWSERS[$i]}" "${CELL_JOB_ARGS[*]}"
+    done
+}
+
+# moodle matrix devices [--devices <file>]
+cmd_matrix_devices() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -h | --help)
+            usage_matrix
+            exit 0
+            ;;
+        --devices)
+            [ -n "${2:-}" ] || die "Option --devices needs a file."
+            MATRIX_DEVICES_FILE="$2"
+            shift 2
+            ;;
+        --devices=*)
+            MATRIX_DEVICES_FILE="${1#--devices=}"
+            shift
+            ;;
+        *)
+            die "Unknown option for 'matrix devices': $1 (see: moodle matrix -h)"
+            ;;
+        esac
+    done
+    printf 'Device pool: %s\n' "$(matrix_devices_path)"
+    if ! devices_load || [ ${#DEV_NAMES[@]} -eq 0 ]; then
+        echo "  (empty: no devices configured on this machine)"
+        return 0
+    fi
+    printf '  %-18s %-16s %-8s %-38s %-6s %s\n' NAME TYPE BROWSER ENDPOINT STATE NOTE
+    local i state
+    for i in "${!DEV_NAMES[@]}"; do
+        if [ -d "$(lock_dir "device:${DEV_NAMES[$i]}")" ]; then state=busy; else state=free; fi
+        printf '  %-18s %-16s %-8s %-38s %-6s %s\n' \
+            "${DEV_NAMES[$i]}" "${DEV_TYPES[$i]}" "${DEV_BROWSERS[$i]}" \
+            "${DEV_ENDPOINTS[$i]}" "$state" "${DEV_NOTES[$i]}"
+    done
+}
+
+# moodle matrix <run|status|cells|devices>
+cmd_matrix() {
+    local sub="${1:-}"
+    case "$sub" in
+    run)
+        shift
+        cmd_matrix_run "$@"
+        ;;
+    status)
+        shift
+        cmd_matrix_status "$@"
+        ;;
+    cells)
+        shift
+        cmd_matrix_cells "$@"
+        ;;
+    devices)
+        shift
+        cmd_matrix_devices "$@"
+        ;;
+    '')
+        usage_matrix
+        exit 1
+        ;;
+    *)
+        die "Unknown matrix subcommand: '$sub'. See: moodle matrix -h"
+        ;;
+    esac
+}
+
+
 # --- Per-run browser capabilities and test-cell identity (Behat) -------------
 #
 # `moodle test` / `moodle ci` can run a suite under a simulated environment: a
@@ -4087,19 +4654,64 @@ ctx_mirror_args() {
             fi
             continue
             ;;
-        esac
-        # 'sync <instance> <spec>': the instance name is the first positional
-        # argument and is never touched.
-        if [ "$command" = "sync" ] && [ "${arg#-}" = "$arg" ]; then
-            positional=$((positional + 1))
-            if [ "$positional" -ge 2 ]; then
-                ctx_mirror_spec "$arg" || return 1
-                arg="$CTX_MIRRORED_SPEC"
+        --cells | --devices)
+            CTX_MIRRORED_ARGS+=("$arg")
+            shift
+            if [ $# -gt 0 ]; then
+                ctx_mirror_file "$1" || return 1
+                CTX_MIRRORED_ARGS+=("$CTX_MIRRORED_FILE")
+                shift
             fi
+            continue
+            ;;
+        --cells=* | --devices=*)
+            if [ -f "${arg#*=}" ]; then
+                ctx_mirror_file "${arg#*=}" || return 1
+                CTX_MIRRORED_ARGS+=("${arg%%=*}=$CTX_MIRRORED_FILE")
+            else
+                CTX_MIRRORED_ARGS+=("$arg")
+            fi
+            shift
+            continue
+            ;;
+        esac
+        # 'sync <instance> <spec>' and 'matrix run <instance> <plugin...>': the
+        # leading positional arguments name an instance and are never touched.
+        if [ "${arg#-}" = "$arg" ]; then
+            case "$command" in
+            sync)
+                positional=$((positional + 1))
+                if [ "$positional" -ge 2 ]; then
+                    ctx_mirror_spec "$arg" || return 1
+                    arg="$CTX_MIRRORED_SPEC"
+                fi
+                ;;
+            matrix)
+                positional=$((positional + 1))
+                if [ "$positional" -ge 3 ]; then
+                    ctx_mirror_spec "$arg" || return 1
+                    arg="$CTX_MIRRORED_SPEC"
+                fi
+                ;;
+            esac
         fi
         CTX_MIRRORED_ARGS+=("$arg")
         shift
     done
+}
+
+# Copies a configuration file given with --cells/--devices onto the target
+# machine and rewrites the argument to where it landed there, so a matrix file
+# that lives under the mirrored home works against a remote context too. A file
+# outside that tree is left alone.
+ctx_mirror_file() {
+    local file="$1" remote
+    CTX_MIRRORED_FILE="$file"
+    [ -f "$file" ] || return 0
+    remote="$(ctx_mirror_path "$file")" || return 0
+    copy_to_remote_mirror "$file" "$remote" || return 1
+    CTX_MIRRORED_FILE="$remote"
+    return 0
 }
 
 # The single point where a command is handed to the machine that owns the
