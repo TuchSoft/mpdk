@@ -38,6 +38,11 @@ TOOLS_DIR="$ROOT/.tools"
 # that line is the only one that differs between machines. <remote-root> is the
 # absolute path of the Moodle_versions copy on the remote machine and is
 # required for remote contexts.
+#
+# plugin paths and remote contexts: '<remote-root>'s parent is the mirror of
+# this machine's $HOME/Progetti over there, so '-P ~/Progetti/x/plugin:target'
+# is copied to the remote machine and rewritten before the command is
+# delegated (see ctx_mirror_args). No extra configuration needed.
 CONTEXTS_FILE="$ROOT/contexts.conf"
 
 # Emits "<flag> <name> <ssh-target> <remote-root>" per configured context ('*'
@@ -1241,6 +1246,8 @@ Options:
                                  Bind/copy a plugin (repeatable)
                                     dev: live bind mount (local paths only)
                                     testing: one-shot copy at up (see: moodle sync)
+                                       on a remote context a local path under ~/Progetti
+                                       is copied into the mirror on that machine first
                                        git refs must be tags or full commit SHAs; branches are not supported
   -t, --testing                  Create a testing instance (moodle-docker) instead of dev (phpmoodle)
       --fresh                    Recreate from zero (drops containers, volumes, instance state)
@@ -1339,7 +1346,8 @@ With no -P given, re-syncs the plugin list already stored on the instance
 
 Global options:
       --docker-context <name>    Sync into the instance of that machine (see contexts.conf)
-      -P local:target            a local path must exist on that machine, not here
+      -P local:target            on a remote context a path under ~/Progetti is
+                                 copied over and used there (see the context notes in run)
 EOF
 }
 
@@ -2625,6 +2633,148 @@ ctx_path_exists() {
         "cd $(ctx_shell_quote "$(ctx_root "$MOODLE_CONTEXT")") && test -d $(ctx_shell_quote "$path")" 2>/dev/null
 }
 
+# --- Mirror of the local project tree on the machine that owns a context ---
+#
+# A remote context executes the whole command on the other machine, so a plugin
+# written as '-P /a/path/on/this/mac:target' was resolved over there, where that
+# path does not exist, and the user had to copy the folder by hand. Instead, the
+# machine that owns a remote context keeps a mirror of the local ~/Progetti
+# tree:
+#
+#   local mirror  = $HOME/Progetti                        (this machine)
+#   remote mirror = dirname(remote-root of the context)   (that machine)
+#
+# remote-root is the path of the Moodle_versions copy over there, so its parent
+# *is* the mirrored directory: the remote side of the mapping needs no extra
+# configuration. A local path under the local mirror maps to the same relative
+# path under the remote mirror; the folder is copied there (rsync -a,
+# incremental and idempotent) before the command is delegated, and the argument
+# is rewritten, so the remote machine gets a path that exists on *its* disk.
+# Paths outside the mirror, and paths that are not here, are passed through
+# untouched: the remote existence check then reports what is missing, as before.
+# '.git' is copied on purpose - moodle-plugin-ci needs it.
+
+# Root of the mirror on this machine, i.e. the project tree shared with the
+# remote contexts.
+ctx_mirror_local_root() {
+    echo "$HOME/Progetti"
+}
+
+# Root of the mirror on the machine that owns the context, derived from its
+# remote-root. Empty when there is no remote root (the local context).
+ctx_mirror_remote_root() {
+    local root
+    root="$(ctx_root "${1:-$MOODLE_CONTEXT}")"
+    [ -n "$root" ] || return 0
+    dirname "$root"
+}
+
+# Prints the mirror path of <path> on the machine that owns the context, or
+# returns 1 when <path> is not under the local mirror. A relative path (or one
+# reached through a symlinked $HOME) is resolved here first, so
+# 'project_x/plugin' typed while sitting in ~/Progetti mirrors too.
+ctx_mirror_path() {
+    local path="$1" local_root remote_root resolved
+    local_root="$(ctx_mirror_local_root)"
+    remote_root="$(ctx_mirror_remote_root)"
+    [ -n "$remote_root" ] || return 1
+    local_root="${local_root%/}"
+    remote_root="${remote_root%/}"
+    case "$path" in
+    "$local_root"/*)
+        echo "$remote_root/${path#"$local_root"/}"
+        return 0
+        ;;
+    esac
+    resolved="$(readlink -f "$path" 2>/dev/null)"
+    [ -n "$resolved" ] || return 1
+    case "$resolved" in
+    "$local_root"/*)
+        echo "$remote_root/${resolved#"$local_root"/}"
+        return 0
+        ;;
+    esac
+    return 1
+}
+
+# Copies one local folder into the remote mirror, creating the parent
+# directories on the way. Prints 'source -> destination' for every copy.
+copy_to_remote_mirror() {
+    local local_path="$1" remote_path="$2"
+    local target remote_parent
+    target="$(ctx_field "$MOODLE_CONTEXT" ssh-target)"
+    command_exists rsync || die "'rsync' is required to mirror $local_path onto the docker context '$MOODLE_CONTEXT'. Install it, or copy that folder there yourself."
+    remote_parent="$(dirname "$remote_path")"
+    echo "Mirroring on docker context '$MOODLE_CONTEXT': $local_path -> $target:$remote_path"
+    ssh -o BatchMode=yes "$target" "mkdir -p $(ctx_shell_quote "$remote_parent")" ||
+        die "Failed to create $remote_parent on $target (docker context '$MOODLE_CONTEXT')."
+    # Trailing slash on the source: the *contents* of the folder land in
+    # remote_path, so repeated runs just update what changed.
+    rsync -a -e "ssh -o BatchMode=yes" --exclude '.DS_Store' --exclude 'node_modules' \
+        "$local_path/" "$target:$remote_path/" ||
+        die "Failed to copy $local_path to $target:$remote_path (docker context '$MOODLE_CONTEXT')."
+}
+
+# Rewrites a single plugin spec for a remote context: '<local>:<target>' becomes
+# '<mirror>:<target>' after the folder has been copied over. The result is left
+# in CTX_MIRRORED_SPEC (not on stdout: this is called while the argument list is
+# being rewritten, and the copy prints its own line). Git specs, paths outside
+# the mirror and paths that are not here are returned unchanged. Returns 1 if
+# the copy failed.
+ctx_mirror_spec() {
+    local spec="$1" local_path target_path remote_path
+    CTX_MIRRORED_SPEC="$spec"
+    if is_git_plugin_spec "$spec"; then
+        return 0
+    fi
+    local_path="${spec%%:*}"
+    target_path="${spec#*:}"
+    if [ -z "$local_path" ] || [ -z "$target_path" ] || [ "$local_path" = "$spec" ]; then
+        return 0
+    fi
+    [ -d "$local_path" ] || return 0
+    remote_path="$(ctx_mirror_path "$local_path")" || return 0
+    copy_to_remote_mirror "$local_path" "$remote_path" || return 1
+    CTX_MIRRORED_SPEC="$remote_path:$target_path"
+    return 0
+}
+
+# Rewrites the plugin specs in an argument list for a remote context, filling
+# CTX_MIRRORED_ARGS. Handles '-P/--plugin <spec>' and, for 'sync', the
+# positional '<instance> <spec>' form.
+ctx_mirror_args() {
+    local command="$1"
+    shift
+    CTX_MIRRORED_ARGS=()
+    local arg positional=0
+    while [ $# -gt 0 ]; do
+        arg="$1"
+        case "$arg" in
+        -P | --plugin)
+            CTX_MIRRORED_ARGS+=("$arg")
+            shift
+            if [ $# -gt 0 ]; then
+                ctx_mirror_spec "$1" || return 1
+                CTX_MIRRORED_ARGS+=("$CTX_MIRRORED_SPEC")
+                shift
+            fi
+            continue
+            ;;
+        esac
+        # 'sync <instance> <spec>': the instance name is the first positional
+        # argument and is never touched.
+        if [ "$command" = "sync" ] && [ "${arg#-}" = "$arg" ]; then
+            positional=$((positional + 1))
+            if [ "$positional" -ge 2 ]; then
+                ctx_mirror_spec "$arg" || return 1
+                arg="$CTX_MIRRORED_SPEC"
+            fi
+        fi
+        CTX_MIRRORED_ARGS+=("$arg")
+        shift
+    done
+}
+
 # The single point where a command is handed to the machine that owns the
 # context.
 #
@@ -2648,6 +2798,12 @@ context_exec() {
     local target root quoted="" arg rc
     target="$(ctx_field "$MOODLE_CONTEXT" ssh-target)"
     root="$(ctx_root "$MOODLE_CONTEXT")"
+
+    # Local plugin paths are copied into the mirror on the target machine and
+    # rewritten to that machine's paths before the command leaves this one.
+    ctx_mirror_args "$command" "$@" || exit 1
+    set -- "${CTX_MIRRORED_ARGS[@]}"
+
     for arg in "$@"; do
         quoted="$quoted $(ctx_shell_quote "$arg")"
     done
