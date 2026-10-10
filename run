@@ -566,6 +566,17 @@ parse_plugin_spec() {
         echo "Error: invalid plugin spec: $pair (expected localpath:targetpath or git+<url>@<ref>:<targetpath>)" >&2
         return 1
     fi
+    # On a remote context the path is resolved on the machine that runs the
+    # containers, not here: this machine's paths do not exist over there, so a
+    # local check would both reject valid specs and accept broken ones.
+    if ctx_is_remote "$MOODLE_CONTEXT"; then
+        if ! ctx_path_exists "$local_path"; then
+            echo "Error: local plugin path does not exist on docker context '$MOODLE_CONTEXT': $local_path" >&2
+            return 1
+        fi
+        echo "$local_path:$target_path"
+        return 0
+    fi
     local abs_path
     abs_path=$(readlink -f "$local_path")
     if [ -z "$abs_path" ] || [ ! -d "$abs_path" ]; then
@@ -2538,6 +2549,19 @@ ctx_instance_url() {
     ssh -o BatchMode=yes "$(ctx_field "$MOODLE_CONTEXT" ssh-target)" \
         "cd $(ctx_shell_quote "$(ctx_root "$MOODLE_CONTEXT")") && MOODLE_CONTEXT=$(ctx_shell_quote "$MOODLE_CONTEXT") MOODLE_UNATTENDED=1 ./run _ctxenv $(ctx_shell_quote "$name")" \
         2>/dev/null | awk -F= '$1 == "URL" { sub(/^URL=/, ""); print; exit }'
+}
+
+# True when <path> is a directory on the machine that owns the context. Local
+# paths are resolved there, because that is where the containers and their bind
+# mounts live: a path on this machine does not exist over there.
+ctx_path_exists() {
+    local path="$1"
+    if ! ctx_is_remote "$MOODLE_CONTEXT"; then
+        [ -d "$path" ]
+        return $?
+    fi
+    ssh -o BatchMode=yes "$(ctx_field "$MOODLE_CONTEXT" ssh-target)" \
+        "cd $(ctx_shell_quote "$(ctx_root "$MOODLE_CONTEXT")") && test -d $(ctx_shell_quote "$path")" 2>/dev/null
 }
 
 # The single point where a command is handed to the machine that owns the
