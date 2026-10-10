@@ -1874,7 +1874,20 @@ cmd_destroy() {
     local NAME="$1"
     read_config "$NAME"
     compose_instance down -v || true
-    rm -rf "$(state_dir "$NAME")"
+
+    # The state directory holds files written by the container user
+    # (www-data on Linux), so a plain rm can fail there. On Linux, when sudo
+    # works without a password, remove it with sudo instead. Best effort
+    # either way: the instance is already destroyed on the container side, so
+    # a leftover directory is a warning and never a command failure.
+    local dir
+    dir="$(state_dir "$NAME")"
+    if [ "$(uname -s)" = "Linux" ] && sudo -n true 2>/dev/null; then
+        sudo -n rm -rf "$dir" ||
+            echo "Warning: could not remove $dir; remove it by hand." >&2
+    else
+        rm -rf "$dir"
+    fi
     echo "Instance '$NAME' destroyed."
 }
 
