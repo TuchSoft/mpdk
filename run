@@ -127,11 +127,15 @@ ctx_local_ips() {
 # True when the context has to be delegated over SSH. 'local' never is, and
 # neither is a context whose ssh target is this very machine: a delegated
 # command arrives here with MOODLE_CONTEXT=<name> set, and without this guard it
-# would delegate to itself forever.
+# would delegate to itself forever. A non-local context without a target is
+# reported as remote on purpose, so ctx_validate refuses it instead of quietly
+# running on the wrong machine.
 ctx_is_remote() {
-    local name="${1:-$MOODLE_CONTEXT}" ip
+    local name="${1:-$MOODLE_CONTEXT}" target ip
     [ "$name" = "local" ] && return 1
-    ip="$(ctx_ip "$name")"
+    target="$(ctx_field "$name" ssh-target)"
+    [ -n "$target" ] || return 0
+    ip="$(ctx_target_ip "$target")"
     case "$ip" in
     "" | 127.0.0.1 | localhost | ::1) return 1 ;;
     esac
