@@ -1669,6 +1669,33 @@ up_dev() {
     open_moodle "$(instance_url)"
 }
 
+# On a Linux Docker daemon a bind-mounted tree is owned by the host user while
+# the container runs as www-data (uid 33): without write access the first
+# 'composer install' dies with "/var/www/html/vendor does not exist and could not
+# be created". Docker Desktop on macOS maps ownership (fakeowner) and hides this
+# entirely, so here the helper is a no-op. Best effort by design: if setfacl or
+# passwordless sudo are missing it warns and lets the run continue.
+fix_host_permissions_linux() {
+    local dir="$1"
+    [ "$(uname -s)" = "Linux" ] || return 0
+    [ -d "$dir" ] || return 0
+    if ! command -v setfacl >/dev/null 2>&1; then
+        echo "Warning: 'setfacl' is missing on this host; containers may not be able to write into $dir." >&2
+        return 0
+    fi
+    if ! sudo -n true 2>/dev/null; then
+        echo "Warning: no passwordless sudo, so $dir was left as it is; containers may not be able to write there." >&2
+        return 0
+    fi
+    # Group www-data (or gid 33) plus setgid on directories keeps the group
+    # stable as the tree grows; the default ACL keeps new files group-writable.
+    sudo -n chgrp -R www-data "$dir" 2>/dev/null || sudo -n chgrp -R 33 "$dir" 2>/dev/null || true
+    sudo -n find "$dir" -type d -exec chmod 2775 {} + 2>/dev/null || true
+    sudo -n find "$dir" -type f -exec chmod 664 {} + 2>/dev/null || true
+    sudo -n setfacl -R -m g::rwx -m d:g::rwx -m d:o::rx "$dir" 2>/dev/null || true
+    return 0
+}
+
 up_testing() {
     local existing="$1" rebuild="$2"
     shift 2
@@ -1693,6 +1720,7 @@ up_testing() {
             echo "Seeding testing tree from versions/$CFG_VERSION (one-time copy, keeps versions/ pristine)..."
             mkdir -p "$www"
             cp -R "$VERSIONS_DIR/$CFG_VERSION/." "$www/"
+            fix_host_permissions_linux "$www"
         fi
     fi
 
