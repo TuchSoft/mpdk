@@ -1439,12 +1439,27 @@ EOF
 
 usage_test() {
     cat <<'EOF'
-Usage: moodle test <name> <plugin> [<plugin>...]
+Usage: moodle test <name> <plugin> [<plugin>...] [--capability <k=v>...] [--cell <name>]
 
 Run phpunit + behat for one or more plugins in a testing instance.
 
 <plugin> is either its path under the docroot (theme/learnflow) or the name it
 is mounted by in the instance (theme_learnflow).
+
+Options:
+  --capability <k=v>    Run Behat under a simulated environment. Repeatable.
+                        Only the Behat part is affected. Accepted keys:
+                          ua=<string>          user agent to present
+                          viewport=<w>x<h>     window/viewport size in pixels
+                          browser=<firefox|chrome>   force the browser
+                          device=<mobile|desktop>    preset viewport (+ marks
+                                                     the run as that class)
+                          endpoint=<url>       WebDriver endpoint to use
+                        With no --capability nothing is set and the run is
+                        exactly what it has always been.
+  --cell <name>         Name of the test cell: exported to the suite as
+                        MOODLE_TEST_CELL (and used as the Behat profile name),
+                        so tests can tell which platform they are running on.
 
 Global options:
       --docker-context <name>    Run the tests on that machine instead (see contexts.conf)
@@ -1471,9 +1486,16 @@ EOF
 
 usage_ci() {
     cat <<'EOF'
-Usage: moodle ci <name> -- <args...>
+Usage: moodle ci <name> -- <args...> [--capability <k=v>...] [--cell <name>]
 
 Raw moodle-plugin-ci passthrough in a dev or testing instance.
+
+Options:
+  --capability <k=v>    Same as for 'moodle test' (see: moodle test -h): the
+                        capability and cell variables are exported for the
+                        command, and on a testing instance the Behat profile is
+                        prepared as well. Repeatable.
+  --cell <name>         Name of the test cell (see: moodle test -h).
 EOF
 }
 
@@ -1543,6 +1565,15 @@ context - and can be looked at afterwards.
            one it reports.
   log      the whole log, as it was written while the job ran.
 
+Options for 'start':
+  --env <K=V>      export K=V in the detached runner. Repeatable.
+  --lock <key>     take the lock <key> before running and release it after.
+                   The runner waits for it to be free (mkdir is atomic) instead
+                   of running twice on the same resource. Repeatable; the
+                   instance lock of the command's own instance is taken as
+                   'instance:<name>' and the device lock of a matrix cell as
+                   'device:<name>'.
+
 Status: running | done | failed. 'failed' also covers a job whose runner
 disappeared without recording an exit code (killed, or machine rebooted).
 
@@ -1558,6 +1589,51 @@ Examples:
   moodle --docker-context z420 job start test learnflow-1 theme/learnflow
   moodle job status 20261010-154512-a1b2 --tail 40
   moodle job list
+EOF
+}
+
+usage_matrix() {
+    cat <<'EOF'
+Usage: moodle matrix run <name> <plugin> [<plugin>...] [--cells <file>] [--devices <file>]
+       moodle matrix status [<run-id>] [--devices <file>]
+       moodle matrix cells  [--cells <file>]
+       moodle matrix devices [--devices <file>]
+
+Run the same suite once per *cell*: a cell is an environment (browser, user
+agent, viewport, and optionally a device from the pool). Every cell is launched
+as a detached job, so a long matrix survives the terminal and the ssh session
+(see: moodle job -h).
+
+  run      expand the cells and start one detached 'moodle test' per cell.
+           Cells on the same instance are serialised: they share the instance's
+           Behat configuration and its single Behat test site, so overlapping
+           them would be a silently wrong run. A cell that needs a device takes
+           that device's lock and waits for it (which is what the pool is for).
+           Failures of the *launch* (unknown device, missing browser at the
+           endpoint, missing cell file) are reported before anything runs.
+  status   one table: cell, device, state, outcome, duration - plus the state of
+           the device pool. The exit code is always 0: read the table.
+  cells    print the expanded cells and stop.
+  devices  print the device pool.
+
+Files (both simple, one record per line, '#' comments, '|' separated):
+  --cells <file>    cell list,      default: <repo>/cells.conf
+  --devices <file>  device pool,    default: <repo>/devices.conf
+
+Cell columns:    <id> | browser=<firefox|chrome> | ua=<string> |
+                 viewport=<w>x<h> | device=<pool device> | extra=<args for test>
+Device columns:  <name> | type=<android|desktop-chrome|desktop-firefox> |
+                 browser=<firefox|chrome> | endpoint=<WebDriver url> |
+                 note=<free text>
+
+Everything is per-machine: endpoints differ between the Mac and the farm, so
+both files are meant to be edited locally (like contexts.conf).
+
+Examples:
+  moodle matrix run learnflow-1 theme/learnflow --cells cells.conf
+  moodle --docker-context z420 matrix run learnflow-1 theme/learnflow
+  moodle --docker-context z420 matrix status
+  moodle matrix devices
 EOF
 }
 
@@ -2372,6 +2448,12 @@ cmd_checklist() {
 }
 
 cmd_test() {
+    # Capability options are pulled out first; with none of them the argument
+    # list is unchanged and this command behaves exactly as it used to.
+    capability_reset
+    capability_parse "$@"
+    set -- "${CAP_ARGS[@]}"
+
     if [ $# -lt 2 ]; then
         usage_test
         exit 1
@@ -2394,6 +2476,14 @@ cmd_test() {
     # sure both test sites exist before running anything.
     ensure_test_environments "$MOODLE_ROOT"
 
+    # A capability run needs a Behat profile of its own: prepared here, once,
+    # before any plugin is run.
+    local cell=0
+    if capability_enabled; then
+        cell=1
+        _cell_prepare
+    fi
+
     local plugin_arg rel PLUGIN
     for plugin_arg in "$@"; do
         # Accept both the plain path and the name the plugin is called by
@@ -2402,7 +2492,12 @@ cmd_test() {
         rel="$(resolve_test_plugin "$plugin_arg")" || exit 1
         PLUGIN="$(get_plugin_path "$rel")"
         compose_testing exec -T -u www-data -w "$MOODLE_ROOT" webserver moodle-plugin-ci phpunit -n -m "$MOODLE_ROOT" "$PLUGIN"
-        compose_testing exec -T -u www-data -w "$MOODLE_ROOT" webserver moodle-plugin-ci behat -n -m "$MOODLE_ROOT" "$PLUGIN"
+        if [ "$cell" = 1 ]; then
+            compose_testing exec -T -u www-data -w "$MOODLE_ROOT" "${CELL_ENV_ARGS[@]}" webserver \
+                moodle-plugin-ci behat -n -m "$MOODLE_ROOT" -p "$CAP_PROFILE" "$PLUGIN"
+        else
+            compose_testing exec -T -u www-data -w "$MOODLE_ROOT" webserver moodle-plugin-ci behat -n -m "$MOODLE_ROOT" "$PLUGIN"
+        fi
     done
 }
 
@@ -2444,6 +2539,10 @@ cmd_fix() {
 }
 
 cmd_ci() {
+    capability_reset
+    capability_parse "$@"
+    set -- "${CAP_ARGS[@]}"
+
     if [ $# -lt 1 ]; then
         usage_ci
         exit 1
@@ -2453,7 +2552,20 @@ cmd_ci() {
     read_config "$NAME"
     [ "${1:-}" = "--" ] && shift
     [ $# -ge 1 ] || die "Specify a moodle-plugin-ci command. See: moodle ci -h"
-    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci "$@"
+
+    local env_args=()
+    if capability_enabled; then
+        if [ "${CFG_MODE:-}" = "testing" ]; then
+            _cell_prepare
+        else
+            capability_preset
+            capability_build_env
+            echo "Note: '$CFG_NAME' is a dev instance, so only the capability variables are exported (Behat profiles are a testing-instance thing)." >&2
+        fi
+        env_args=("${CELL_ENV_ARGS[@]}")
+    fi
+
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" "${env_args[@]}" webserver moodle-plugin-ci "$@"
 }
 
 cmd_style() {
@@ -3020,6 +3132,483 @@ cmd_job() {
         die "Unknown job subcommand: '$sub'. See: moodle job -h"
         ;;
     esac
+}
+
+# --- Per-run browser capabilities and test-cell identity (Behat) -------------
+#
+# `moodle test` / `moodle ci` can run a suite under a simulated environment: a
+# different user agent, a different viewport, a device class. Nothing new is
+# invented for it - the mechanism is the one Moodle and moodle-plugin-ci already
+# use, the `capabilities` element of a Behat profile.
+#
+#   * MOODLE_BEHAT_CHROME_CAPABILITIES / MOODLE_BEHAT_FIREFOX_CAPABILITIES are
+#     read by moodle-plugin-ci (src/Bridge/MoodleConfig.php) and substituted,
+#     verbatim, into the config.php it generates, where they become
+#     $CFG->behat_profiles[<browser>]['capabilities']; the default is '[]'. They
+#     hold a PHP array *literal*, not JSON and not key:value. We emit the same
+#     format, so 'moodle ci <name> -- install' behaves as it does with a
+#     hand-written variable.
+#   * Behat takes profile, browser and capabilities from the behat.yml Moodle
+#     generated, not from config.php: BEHAT_PARAMS does *not* override it (the
+#     file wins - verified against the farm). A capability therefore has to
+#     reach the profile that gets compiled into that file, and the file has to
+#     be regenerated afterwards.
+#   * On a testing instance that profile comes from moodle-docker's
+#     config.docker-template.php, which has no capabilities at all, so there is
+#     nothing there that could translate a variable into one. _cell_ensure_config
+#     appends an env-gated block to the instance's config.php once; the block
+#     does nothing at all unless MOODLE_CLI_CELL is set, so a run that uses no
+#     capability behaves exactly as it did before this existed.
+#
+# MOODLE_TEST_CELL carries the cell name into the suite, and MOODLE_TEST_PROFILE
+# names the Behat profile it ran under, so tests can tell which platform they
+# are on.
+
+CAP_ARGS=()          # arguments that were not capability options
+CAP_UA=""
+CAP_VIEWPORT=""
+CAP_DEVICE=""
+CAP_BROWSER=""
+CAP_ENDPOINT=""
+CAP_CELL=""
+CAP_PROFILE=""
+CELL_ENV_ARGS=()     # '-e VAR=value' arguments for compose exec
+
+capability_reset() {
+    CAP_ARGS=()
+    CAP_UA=""
+    CAP_VIEWPORT=""
+    CAP_DEVICE=""
+    CAP_BROWSER=""
+    CAP_ENDPOINT=""
+    CAP_CELL=""
+    CAP_PROFILE=""
+    CELL_ENV_ARGS=()
+}
+
+cap_is_int() {
+    case "$1" in
+    '' | *[!0-9]*) return 1 ;;
+    *) return 0 ;;
+    esac
+}
+
+# capability_set <key> <value>: validates one --capability option.
+capability_set() {
+    local key="$1" value="$2"
+    case "$key" in
+    ua | user-agent)
+        CAP_UA="$value"
+        ;;
+    viewport | window-size)
+        case "$value" in
+        *x*) ;;
+        *) die "Invalid capability viewport=$value: expected <width>x<height>, e.g. viewport=1280x800." ;;
+        esac
+        cap_is_int "${value%x*}" && cap_is_int "${value#*x}" ||
+            die "Invalid capability viewport=$value: width and height must be whole pixels, e.g. viewport=1280x800."
+        CAP_VIEWPORT="$value"
+        ;;
+    browser)
+        case "$value" in
+        firefox | chrome) CAP_BROWSER="$value" ;;
+        *) die "Invalid capability browser=$value: this farm drives firefox and chrome." ;;
+        esac
+        ;;
+    device)
+        case "$value" in
+        mobile | desktop) CAP_DEVICE="$value" ;;
+        *)
+            die "Invalid capability device=$value: use 'mobile' or 'desktop' (a device from the pool is chosen by the 'device' column of a cells file)."
+            ;;
+        esac
+        ;;
+    endpoint | wd-host | wd_host)
+        CAP_ENDPOINT="$value"
+        ;;
+    *)
+        die "Unknown capability '$key'. Known: ua, viewport, browser, device, endpoint. See: moodle test -h"
+        ;;
+    esac
+}
+
+# capability_parse <args...>: pulls the capability options out and leaves every
+# other argument, in order, in CAP_ARGS. Without a capability option the result
+# is the argument list unchanged, which is what keeps existing runs identical.
+capability_parse() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --)
+            # Everything after '--' belongs to the command being run.
+            CAP_ARGS+=("$@")
+            return 0
+            ;;
+        --capability | --caps)
+            [ -n "${2:-}" ] || die "Option $1 needs a k=v value (see: moodle test -h)."
+            case "$2" in
+            *=*) ;;
+            *) die "Option $1 needs a k=v value, got '$2' (see: moodle test -h)." ;;
+            esac
+            capability_set "${2%%=*}" "${2#*=}"
+            shift 2
+            ;;
+        --capability=* | --caps=*)
+            local kv="${1#*=}"
+            case "$kv" in
+            *=*) ;;
+            *) die "Option ${1%%=*} needs a k=v value, got '$kv' (see: moodle test -h)." ;;
+            esac
+            capability_set "${kv%%=*}" "${kv#*=}"
+            shift
+            ;;
+        --cell)
+            [ -n "${2:-}" ] || die "Option --cell needs a name."
+            CAP_CELL="$2"
+            shift 2
+            ;;
+        --cell=*)
+            CAP_CELL="${1#--cell=}"
+            shift
+            ;;
+        *)
+            CAP_ARGS+=("$1")
+            shift
+            ;;
+        esac
+    done
+}
+
+capability_enabled() {
+    [ -n "$CAP_UA$CAP_VIEWPORT$CAP_DEVICE$CAP_BROWSER$CAP_ENDPOINT$CAP_CELL" ]
+}
+
+# A device class is a preset: it fills in what was not asked for explicitly and
+# labels the run, so that a suite can branch on MOODLE_TEST_DEVICE.
+capability_preset() {
+    case "$CAP_DEVICE" in
+    mobile) [ -n "$CAP_VIEWPORT" ] || CAP_VIEWPORT="390x844" ;;
+    desktop) [ -n "$CAP_VIEWPORT" ] || CAP_VIEWPORT="1280x800" ;;
+    esac
+}
+
+capability_browser() {
+    if [ -n "$CAP_BROWSER" ]; then
+        echo "$CAP_BROWSER"
+    else
+        echo firefox
+    fi
+}
+
+# The Behat profile this run defines: the cell name, made safe to be a YAML key
+# and a --profile argument.
+capability_profile() {
+    local name="$CAP_CELL"
+    [ -n "$name" ] || name="cell"
+    printf '%s' "$name" | sed 's/[^A-Za-z0-9_-]/-/g' | cut -c1-40
+}
+
+# The WebDriver endpoint of the run. Default is the selenium service of the
+# moodle-docker stack, which is how a testing instance runs Behat today.
+capability_wd_host() {
+    if [ -n "$CAP_ENDPOINT" ]; then
+        echo "$CAP_ENDPOINT"
+    else
+        echo 'http://selenium:4444/wd/hub'
+    fi
+}
+
+# Escapes a value for a single-quoted PHP string / a JSON string.
+cap_php_str() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\'/\\\'}"
+    printf '%s' "$s"
+}
+cap_json_str() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+# The value of the official MOODLE_BEHAT_*_CAPABILITIES variable: a PHP array
+# literal for the profile's `capabilities` element. Chrome takes command-line
+# switches, Firefox takes Gecko args plus the user-agent pref.
+# cap_php_join <part>... : joins the parts with ', ' (empty array -> '').
+cap_php_join() {
+    local joined="" p
+    for p in "$@"; do
+        if [ -z "$joined" ]; then joined="$p"; else joined="$joined, $p"; fi
+    done
+    printf '%s' "$joined"
+}
+
+capability_php_capabilities() {
+    local parts=()
+    if [ "$(capability_browser)" = "chrome" ]; then
+        [ -n "$CAP_UA" ] && parts+=("'--user-agent=$(cap_php_str "$CAP_UA")'")
+        [ -n "$CAP_VIEWPORT" ] &&
+            parts+=("'--window-size=${CAP_VIEWPORT%x*},${CAP_VIEWPORT#*x}'")
+        [ ${#parts[@]} -gt 0 ] || {
+            echo '[]'
+            return 0
+        }
+        echo "['extra_capabilities' => ['goog:chromeOptions' => ['args' => [$(cap_php_join "${parts[@]}")]]]]"
+        return 0
+    fi
+    if [ -n "$CAP_VIEWPORT" ]; then
+        parts+=("'args' => ['-width', '${CAP_VIEWPORT%x*}', '-height', '${CAP_VIEWPORT#*x*}']")
+    fi
+    if [ -n "$CAP_UA" ]; then
+        parts+=("'prefs' => ['general.useragent.override' => '$(cap_php_str "$CAP_UA")']")
+    fi
+    [ ${#parts[@]} -gt 0 ] || {
+        echo '[]'
+        return 0
+    }
+    echo "['extra_capabilities' => ['moz:firefoxOptions' => [$(cap_php_join "${parts[@]}")]]]"
+}
+
+# The same capabilities as JSON, for the block the CLI puts in the instance's
+# config.php (PHP there, so it can be decoded without evaluating anything).
+capability_json_capabilities() {
+    local args="" prefs="" inner=""
+    if [ "$(capability_browser)" = "chrome" ]; then
+        [ -n "$CAP_UA" ] && args="$args\"--user-agent=$(cap_json_str "$CAP_UA")\","
+        [ -n "$CAP_VIEWPORT" ] &&
+            args="$args\"--window-size=${CAP_VIEWPORT%x*},${CAP_VIEWPORT#*x}\","
+        [ -n "$args" ] || {
+            printf '{}'
+            return 0
+        }
+        printf '{"extra_capabilities":{"goog:chromeOptions":{"args":[%s]}}}' "${args%,}"
+        return 0
+    fi
+    if [ -n "$CAP_VIEWPORT" ]; then
+        args="\"-width\",\"${CAP_VIEWPORT%x*}\",\"-height\",\"${CAP_VIEWPORT#*x}\""
+        inner="$inner\"args\":[$args],"
+    fi
+    if [ -n "$CAP_UA" ]; then
+        prefs="\"general.useragent.override\":\"$(cap_json_str "$CAP_UA")\""
+        inner="$inner\"prefs\":{$prefs},"
+    fi
+    [ -n "$inner" ] || {
+        printf '{}'
+        return 0
+    }
+    printf '{"extra_capabilities":{"moz:firefoxOptions":{%s}}}' "${inner%,}"
+}
+
+capability_json_payload() {
+    printf '{"profile":"%s","browser":"%s","wd_host":"%s","capabilities":%s}' \
+        "$(cap_json_str "$(capability_profile)")" \
+        "$(cap_json_str "$(capability_browser)")" \
+        "$(cap_json_str "$(capability_wd_host)")" \
+        "$(capability_json_capabilities)"
+}
+
+# Builds the environment a cell runs with: the cell identity for the suite, the
+# CLI payload that defines the Behat profile, and the two official
+# moodle-plugin-ci variables in their own format.
+capability_build_env() {
+    local browser php
+    browser="$(capability_browser)"
+    php="$(capability_php_capabilities)"
+    CAP_PROFILE="$(capability_profile)"
+
+    CELL_ENV_ARGS=(
+        -e "MOODLE_TEST_CELL=${CAP_CELL:-cell}"
+        -e "MOODLE_TEST_PROFILE=$CAP_PROFILE"
+        -e "MOODLE_CLI_CELL=$(capability_json_payload)"
+        -e "MOODLE_BEHAT_DEFAULT_BROWSER=$browser"
+    )
+    [ -n "$CAP_DEVICE" ] && CELL_ENV_ARGS+=(-e "MOODLE_TEST_DEVICE=$CAP_DEVICE")
+    if [ "$browser" = "chrome" ]; then
+        CELL_ENV_ARGS+=(-e "MOODLE_BEHAT_CHROME_CAPABILITIES=$php")
+    else
+        CELL_ENV_ARGS+=(-e "MOODLE_BEHAT_FIREFOX_CAPABILITIES=$php")
+    fi
+}
+
+# Refuses a cell whose browser the WebDriver endpoint does not offer. A browser
+# that is not there must be a clear error before anything runs: a suite that
+# quietly drives another browser is worse than no suite at all.
+capability_check_endpoint() {
+    local url status body browsers
+    url="$(capability_wd_host)"
+    status="${url%/wd/hub}"
+    status="${status%/}"
+    status="$status/status"
+
+    body="$(compose_testing exec -T -u www-data -e "MOODLE_CLI_CHECK_URL=$status" webserver \
+        php -r 'echo (string)@file_get_contents(getenv("MOODLE_CLI_CHECK_URL"));' 2>/dev/null)"
+
+    if [ -z "$body" ]; then
+        die "Cell '${CAP_CELL:-cell}': no WebDriver endpoint answered at $status.
+It is reached from inside instance '$CFG_NAME', not from this machine, so the
+browser node has to be running and on the instance's docker network. Check it,
+or give the cell another device in the cells file."
+    fi
+
+    # Selenium lists the browsers it can start; a bare chromedriver answers with
+    # its build info and is chrome by construction.
+    browsers="$(printf '%s' "$body" | tr -d '\\' |
+        grep -o '"browserName"[[:space:]]*:[[:space:]]*"[^"]*"' |
+        sed 's/.*:[[:space:]]*"//;s/"$//' | sort -u | tr '\n' ' ')"
+
+    if [ -z "$browsers" ]; then
+        case "$body" in
+        *ChromeDriver*)
+            [ "$(capability_browser)" = chrome ] && return 0
+            die "Cell '${CAP_CELL:-cell}': $status is a ChromeDriver and cannot run $(capability_browser)."
+            ;;
+        esac
+        # Not a shape we know: say so out loud rather than pretend we checked.
+        echo "Warning: cell '${CAP_CELL:-cell}': could not read the browsers offered by $status; not checking it." >&2
+        return 0
+    fi
+
+    case " $browsers " in
+    *" $(capability_browser) "*) return 0 ;;
+    esac
+    die "Cell '${CAP_CELL:-cell}' asks for $(capability_browser), but $status offers only: $browsers.
+Serve that browser on that endpoint, or change the cell in the cells file (a
+cell with no device uses the instance's own selenium)."
+}
+
+# Host path of the directory that holds the instance's config.php (its Moodle
+# root). Testing instances keep their own tree, or share versions/<v> with
+# --bind.
+instance_moodle_root_host() {
+    if [ "${CFG_BIND:-0}" = "1" ]; then
+        echo "$VERSIONS_DIR/$CFG_VERSION"
+    else
+        echo "$(state_dir "$CFG_NAME")/www"
+    fi
+}
+
+CELL_CONFIG_MARKER="// --- moodle CLI: per-run Behat cell"
+
+# The block appended to an instance's config.php. It only ever adds one profile,
+# and only while MOODLE_CLI_CELL is set for the process that reads the file.
+cell_config_block() {
+    cat <<'PHP'
+
+// --- moodle CLI: per-run Behat cell (appended by the `moodle` CLI) ----------
+// Inert unless MOODLE_CLI_CELL is set in the environment of the process that
+// runs Behat. The payload is a JSON object:
+//   {"profile":"<name>","browser":"<firefox|chrome>","wd_host":"<url>",
+//    "capabilities": {...}}
+// It defines one extra $CFG->behat_profiles entry, so a run selects it with
+// `moodle-plugin-ci behat -p <profile>` and the profiles the instance already
+// had are left untouched. With the variable unset, nothing here has any effect.
+if (($__mclijson = getenv('MOODLE_CLI_CELL')) !== false && $__mclijson !== '') {
+    $__mclicell = json_decode($__mclijson, true);
+    if (is_array($__mclicell) && !empty($__mclicell['profile'])) {
+        if (empty($CFG->behat_profiles) || !is_array($CFG->behat_profiles)) {
+            $CFG->behat_profiles = [];
+        }
+        $__mcliprof = [];
+        if (!empty($__mclicell['browser'])) {
+            $__mcliprof['browser'] = (string)$__mclicell['browser'];
+        }
+        if (!empty($__mclicell['wd_host'])) {
+            $__mcliprof['wd_host'] = (string)$__mclicell['wd_host'];
+        }
+        if (isset($__mclicell['capabilities']) && is_array($__mclicell['capabilities'])
+                && $__mclicell['capabilities']) {
+            $__mcliprof['capabilities'] = $__mclicell['capabilities'];
+        }
+        $CFG->behat_profiles[(string)$__mclicell['profile']] = $__mcliprof;
+        unset($__mclijson, $__mclicell, $__mcliprof);
+    }
+}
+PHP
+}
+
+# Adds the block to the instance's config.php, once. Atomic: a new file is built
+# next to the old one and renamed over it, so a half-written config is never
+# read by a running container.
+_cell_ensure_config() {
+    local root file tmp
+    root="$(instance_moodle_root_host)"
+    file="$root/config.php"
+    [ -f "$file" ] ||
+        die "No config.php for instance '$CFG_NAME' ($file): create the instance with 'moodle up' first."
+
+    if grep -qF "$CELL_CONFIG_MARKER" "$file"; then
+        return 0
+    fi
+
+    tmp="$file.cell.$$"
+    cp -p "$file" "$tmp" || die "Cannot write next to $file."
+    if ! cell_config_block >>"$tmp"; then
+        rm -f "$tmp"
+        die "Cannot append the cell block to $file."
+    fi
+    if ! mv -f "$tmp" "$file"; then
+        rm -f "$tmp"
+        die "Cannot replace $file."
+    fi
+    echo "Added the per-run Behat cell block to $file (inert without a cell)."
+}
+
+# Regenerates the Behat configuration from $CFG->behat_profiles, without the
+# theme rebuild that `util_single_run.php --enable` also does (about 2s against
+# two minutes). Behat reads the profile from this generated file, so a changed
+# profile only takes effect after it has been written again.
+_cell_refresh_behat_config() {
+    local tmp
+    tmp="$(mktemp "${TMPDIR:-/tmp}/moodle-cell-refresh.XXXXXX.php")"
+    cat >"$tmp" <<'PHP'
+<?php
+// Regenerate the Behat configuration from $CFG->behat_profiles.
+define('CLI_SCRIPT', true);
+define('CACHE_DISABLE_ALL', true);
+require(getcwd() . '/config.php');
+require_once($CFG->libdir . '/behat/lib.php');
+require_once($CFG->libdir . '/behat/classes/behat_command.php');
+require_once($CFG->libdir . '/behat/classes/behat_config_manager.php');
+behat_config_manager::update_config_file();
+PHP
+    if ! compose_testing cp "$tmp" webserver:/tmp/moodle-cell-refresh.php >/dev/null; then
+        rm -f "$tmp"
+        die "Cannot put the Behat refresh script into instance '$CFG_NAME'."
+    fi
+    rm -f "$tmp"
+
+    if ! compose_testing exec -T -u www-data -w "$(container_moodle_root)" "${CELL_ENV_ARGS[@]}" \
+        webserver php /tmp/moodle-cell-refresh.php; then
+        die "Could not regenerate the Behat configuration for cell '${CAP_CELL:-cell}' on '$CFG_NAME'.
+Refusing to run the suite with the wrong profile."
+    fi
+}
+
+# Last gate before the suite starts: the profile this run needs is really in the
+# configuration Behat is about to read. A run that silently used another profile
+# is exactly what this whole mechanism has to prevent.
+_cell_verify_behat_config() {
+    # $CFG->behat_dataroot is /var/www/behatdata in the moodle-docker template
+    # every testing instance of this CLI is built from.
+    local yml="/var/www/behatdata/behatrun/behat/behat.yml"
+    if ! compose_testing exec -T -u www-data webserver test -f "$yml"; then
+        die "No generated Behat configuration at $yml on '$CFG_NAME': run 'moodle test $CFG_NAME <plugin>' once, or 'moodle up' to install the test site."
+    fi
+    if ! compose_testing exec -T -u www-data webserver grep -q "^$CAP_PROFILE:" "$yml"; then
+        die "The Behat configuration on '$CFG_NAME' has no profile '$CAP_PROFILE' after the refresh.
+Refusing to run: a suite that quietly runs under another profile is worse than no run."
+    fi
+}
+
+# Everything a capability run needs, in order: the endpoint must be able to
+# serve the browser, then the profile must exist, then Behat must see it.
+_cell_prepare() {
+    capability_preset
+    capability_build_env
+    capability_check_endpoint
+    _cell_ensure_config
+    _cell_refresh_behat_config
+    _cell_verify_behat_config
 }
 
 cmd_ref() {
