@@ -19,6 +19,9 @@ VERSIONS_DIR="$ROOT/versions"
 ZIP_DIR="$ROOT/zip"
 PHPMOODLE_DIR="$ROOT/phpmoodle"
 MOODLE_DOCKER_DIR="$ROOT/moodle-docker"
+# Small generated helpers (currently only the docker-compose compatibility
+# shim). Recreated on demand, safe to delete.
+TOOLS_DIR="$ROOT/.tools"
 
 
 # --- Version profile table (single source of truth per Moodle version) ---
@@ -28,6 +31,7 @@ MOODLE_DOCKER_DIR="$ROOT/moodle-docker"
 profile_405() { PHP=8.3; PG=13; NODE_VERSION=18; }   # Moodle 4.5       -> PHP 8.1-8.3
 profile_500() { PHP=8.4; PG=14; NODE_VERSION=20; }   # Moodle 5.0       -> PHP 8.1-8.4
 profile_502() { PHP=8.4; PG=16; NODE_VERSION=22; }   # Moodle 5.0.2/5.2 -> PHP 8.2-8.4
+profile_503() { PHP=8.4; PG=17; NODE_VERSION=22; }   # Moodle 5.3     -> PHP 8.3-8.4
 
 load_profile() {
     local version="$1"
@@ -52,6 +56,18 @@ container_docroot() {
     else
         echo "/var/www/html"
     fi
+}
+
+# Moodle *root* inside the container: the directory that holds config.php,
+# composer.json and - crucially - vendor/.
+#
+# Moodle 5.1 moved the web root to public/, but composer's vendor directory
+# stays at the root: the vendor tree lives in /var/www/html/vendor, not in
+# /var/www/html/public/vendor. Tools that take a "moodle root" (moodle-plugin-ci
+# -m/--moodle, admin/tool/phpunit/cli/init.php, ...) need this path, while
+# plugin paths are relative to the docroot (see get_plugin_path).
+container_moodle_root() {
+    echo "/var/www/html"
 }
 
 # Real Moodle config.php path inside the container. For versions with a public/
@@ -181,6 +197,185 @@ state_dir() {
 
 instance_exists() {
     [ -f "$(state_dir "$1")/config.env" ]
+}
+
+# Format a Unix timestamp to a human-readable local date/time.
+# Tries GNU date first, then BSD date, then falls back to the raw timestamp.
+format_date() {
+    local ts="${1:-0}"
+    if [ -z "$ts" ] || [ "$ts" = "0" ] || [ "$ts" = "-1" ]; then
+        echo "unknown"
+        return
+    fi
+    if command_exists date; then
+        # GNU
+        date -d "@$ts" '+%Y-%m-%d %H:%M %Z' 2>/dev/null && return
+        # BSD / macOS
+        date -r "$ts" '+%Y-%m-%d %H:%M %Z' 2>/dev/null && return
+    fi
+    echo "$ts"
+}
+
+iso_date() {
+    local ts="${1:-0}"
+    if [ -z "$ts" ] || [ "$ts" = "0" ] || [ "$ts" = "-1" ]; then
+        echo "unknown"
+        return
+    fi
+    if command_exists date; then
+        date -d "@$ts" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null && return
+        date -r "$ts" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null && return
+    fi
+    echo "$ts"
+}
+
+# Best-effort birth time of a path. Falls back to mtime if birth time is unavailable.
+instance_birth() {
+    local path="$1"
+    local birth=""
+    if command_exists stat; then
+        # BSD / macOS
+        birth=$(stat -f '%B' "$path" 2>/dev/null)
+        if [ -z "$birth" ] || [ "$birth" = "-1" ]; then
+            # GNU
+            birth=$(stat -c '%W' "$path" 2>/dev/null)
+        fi
+    fi
+    if [ -z "$birth" ] || [ "$birth" = "0" ] || [ "$birth" = "-1" ]; then
+        birth=$(instance_mtime "$path")
+    fi
+    echo "$birth"
+}
+
+instance_mtime() {
+    local path="$1"
+    local mtime="0"
+    if command_exists stat; then
+        mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=$(stat -c '%Y' "$path" 2>/dev/null)
+    fi
+    echo "${mtime:-0}"
+}
+
+# Convert bytes to a compact human-readable size (integer units).
+human_size() {
+    local bytes="${1:-0}"
+    if [ -z "$bytes" ] || [ "$bytes" = "0" ]; then
+        echo "0B"
+        return
+    fi
+    local unit="B" div=1
+    if [ "$bytes" -ge 1099511627776 ]; then unit="T"; div=1099511627776
+    elif [ "$bytes" -ge 1073741824 ]; then unit="G"; div=1073741824
+    elif [ "$bytes" -ge 1048576 ]; then unit="M"; div=1048576
+    elif [ "$bytes" -ge 1024 ]; then unit="K"; div=1024
+    fi
+    printf '%s%s\n' "$((bytes / div))" "$unit"
+}
+
+# Host-side instance directory size, in bytes.
+instance_dir_size() {
+    local name="$1"
+    local dir
+    dir="$(state_dir "$name")"
+    if [ ! -d "$dir" ]; then
+        echo "0"
+        return
+    fi
+    local bytes
+    bytes=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
+    if [ -n "$bytes" ] && [ "$bytes" -gt 0 ]; then
+        echo "$((bytes * 1024))"
+    else
+        echo "0"
+    fi
+}
+
+# Derive the base image tag from the instance's version profile, DB choice, and mode.
+instance_base_image() {
+    local name="$1"
+    read_config "$name"
+    load_profile "$CFG_VERSION"
+    if [ "$CFG_MODE" = "testing" ]; then
+        echo "moodlehq/moodle-php-apache:${PHP}"
+        return
+    fi
+    local tag="$PHP"
+    [ "${CFG_DB:-pgsql}" = "oracle" ] && tag="${PHP}-oracle"
+    echo "tuchsoft/moodle-base:${tag}"
+}
+
+# Derive the runtime webserver image tag.
+instance_runtime_image() {
+    local name="$1"
+    read_config "$name"
+    load_profile "$CFG_VERSION"
+    if [ "$CFG_MODE" = "testing" ]; then
+        echo "moodlehq/moodle-php-apache:${PHP}"
+        return
+    fi
+    local php="$PHP"
+    [ "${CFG_DB:-pgsql}" = "oracle" ] && php="${PHP}-oracle"
+    echo "tuchsoft/moodle:${CFG_VERSION}-${php}"
+}
+
+# Sum the sizes (in bytes) of Docker images that belong to this instance.
+# This catches the project-built webserver image; DB images are usually pulled
+# and shared across instances, so they are reported separately.
+instance_image_size() {
+    local name="$1"
+    local project="moodle-${name}"
+    local total=0
+    local ids
+    # First try images labelled by docker compose for this project.
+    ids=$(docker images -q -f "label=com.docker.compose.project=${project}" 2>/dev/null | sort -u)
+    # Fallback to the derived runtime image if no labelled images are found.
+    if [ -z "$ids" ]; then
+        local img
+        img=$(instance_runtime_image "$name")
+        ids=$(docker images -q "$img" 2>/dev/null | sort -u)
+    fi
+    [ -z "$ids" ] && { echo "0"; return; }
+    local id
+    for id in $ids; do
+        local sz
+        sz=$(docker inspect --format='{{.Size}}' "$id" 2>/dev/null)
+        total=$((total + ${sz:-0}))
+    done
+    echo "$total"
+}
+
+# Best-effort volume sizes for the instance, using 'docker system df -v'.
+# Prints one "name size" pair per line; sizes are Docker's human-readable values.
+instance_volume_sizes() {
+    local name="$1"
+    local prefix="moodle-${name}_"
+    docker system df -v 2>/dev/null | awk -v prefix="$prefix" '
+        /^VOLUME NAME/ { in_volumes=1; next }
+        in_volumes && /^[A-Za-z0-9]/ {
+            if ($1 ~ "^" prefix) { print $1, $NF }
+        }
+        in_volumes && /^$/ { exit }
+    '
+}
+
+# Total volume size in bytes (best-effort). Returns 0 if parsing fails.
+instance_volume_size() {
+    local name="$1"
+    local line total=0
+    while IFS= read -r line; do
+        local size
+        size=$(echo "$line" | awk '{print $NF}')
+        case "$size" in
+            *[Tt][Bb]) val=$(echo "${size%??}" | awk '{print $1 * 1099511627776}') ;;
+            *[Gg][Bb]) val=$(echo "${size%??}" | awk '{print $1 * 1073741824}') ;;
+            *[Mm][Bb]) val=$(echo "${size%??}" | awk '{print $1 * 1048576}') ;;
+            *[Kk][Bb]) val=$(echo "${size%??}" | awk '{print $1 * 1024}') ;;
+            *[Bb])     val=$(echo "${size%?}" | awk '{print $1}') ;;
+            *)         val="0" ;;
+        esac
+        total=$(awk "BEGIN {print $total + (${val:-0})}")
+    done < <(instance_volume_sizes "$name")
+    printf '%.0f\n' "$total"
 }
 
 # Validates and normalizes a plugin spec.
@@ -344,6 +539,18 @@ write_config() {
     local dir
     dir="$(state_dir "$name")"
     mkdir -p "$dir"
+
+    # Preserve original creation timestamp on rewrites (e.g. moodle up).
+    local created_at
+    created_at=$(awk -F= '/^CFG_CREATED_AT=/ {print $2}' "$dir/config.env" 2>/dev/null)
+    if [ -z "$created_at" ]; then
+        if command_exists date; then
+            created_at=$(date +%s 2>/dev/null || echo "0")
+        else
+            created_at=$(instance_mtime "$dir")
+        fi
+    fi
+
     {
         printf 'CFG_NAME=%q\n' "$name"
         printf 'CFG_VERSION=%q\n' "$version"
@@ -353,6 +560,7 @@ write_config() {
         printf 'CFG_BROWSER=%q\n' "$browser"
         printf 'CFG_WITH=%q\n' "$with"
         printf 'CFG_BIND=%q\n' "$bind"
+        printf 'CFG_CREATED_AT=%q\n' "$created_at"
         printf 'CFG_PLUGINS=('
         local p
         for p in "${plugins[@]}"; do printf '%q ' "$p"; done
@@ -378,6 +586,73 @@ read_config() {
 
 
 # --- Compose helpers ---
+
+# Informational lines that the vendored moodle-docker wrapper writes to
+# *stdout*. They must never be shown to the user, and - far more important -
+# must never be captured by command substitution: `cid="$(compose_testing ps -q
+# webserver)"` used to return the warning line plus the container id, and
+# handing that to `docker cp` is what produced the daemon's "404 page not
+# found" together with empty plugin directories (see sync_one_plugin).
+COMPOSE_TESTING_NOISE='^Including local options from |^Compose v2 is not available in Docker CLI, falling back to use docker-compose script$'
+
+# The vendored moodle-docker wrapper (moodle-docker/bin/moodle-docker-compose)
+# picks between `docker compose` and the legacy standalone `docker-compose`
+# binary by matching the Compose version against `^v?2`. Current Docker CLIs
+# report a major version >= 3 (e.g. v5.5.1), so the test fails and the wrapper
+# silently falls back to `docker-compose` - which Docker Desktop no longer
+# ships (on this machine /usr/local/bin/docker-compose is a dangling symlink).
+#
+# The wrapper lives in a git submodule that `moodle init` / `moodle selfupdate`
+# re-checkout (`git submodule update --remote`), so patching it in place would
+# be reverted without warning. Instead we make the fallback path work: if no
+# usable standalone `docker-compose` is on PATH, we drop a shim that forwards
+# to the Compose CLI plugin. The shim is the same Compose binary, so behaviour
+# is identical, and it is regenerated automatically if deleted.
+ensure_compose_fallback() {
+    [ "${COMPOSE_FALLBACK_CHECKED:-0}" = "1" ] && return 0
+    COMPOSE_FALLBACK_CHECKED=1
+
+    # A standalone docker-compose that actually runs is good enough.
+    if command_exists docker-compose && docker-compose version >/dev/null 2>&1; then
+        return 0
+    fi
+    # No Compose CLI plugin either: let the wrapper fail on its own terms.
+    docker compose version >/dev/null 2>&1 || return 0
+
+    local shim="$TOOLS_DIR/docker-compose"
+    if [ ! -x "$shim" ]; then
+        mkdir -p "$TOOLS_DIR"
+        cat >"$shim" <<'SHIM'
+#!/bin/sh
+# Generated by the `moodle` CLI. The vendored moodle-docker wrapper falls back
+# to the legacy `docker-compose` executable when it fails to recognise the
+# installed Compose version. Docker Desktop no longer ships that binary, so
+# point it at the Compose CLI plugin instead. Safe to delete; recreated on use.
+exec docker compose "$@"
+SHIM
+        chmod +x "$shim"
+    fi
+    case ":$PATH:" in
+    *":$TOOLS_DIR:"*) ;;
+    *) export PATH="$TOOLS_DIR:$PATH" ;;
+    esac
+}
+
+# Container id of the instance's webserver service.
+# Deliberately strict: `docker compose ps -q` output has historically been
+# polluted by the wrapper's stdout chatter, and a polluted value is handed
+# straight to `docker cp`, where it surfaces as a confusing daemon error while
+# leaving an empty directory behind. Fail with something actionable instead.
+instance_webserver_container() {
+    local cid
+    cid="$(compose_testing ps -q webserver 2>/dev/null | head -n1 | tr -d '[:space:]')"
+    case "$cid" in
+    "" | *[!0-9a-f]*)
+        die "Could not resolve the webserver container for '$CFG_NAME' (got: '${cid:-<empty>}'). Is the instance running? Try: moodle up $CFG_NAME"
+        ;;
+    esac
+    echo "$cid"
+}
 
 db_service_name() {
     echo "database-${CFG_DB:-pgsql}"
@@ -470,9 +745,18 @@ testing_compose_env() {
 
 compose_testing() {
     testing_compose_env
-    # moodle-docker-compose prints "Including local options..." to stdout;
-    # suppress that wrapper noise so command output is clean.
-    "$MOODLE_DOCKER_DIR/bin/moodle-docker-compose" "$@" | grep -v '^Including local options from'
+    ensure_compose_fallback
+    # moodle-docker-compose prints informational lines to stdout (see
+    # COMPOSE_TESTING_NOISE). Filter them, but keep the exit status of the
+    # underlying command: a plain `cmd | grep -v` pipeline would report grep's
+    # status instead, which makes every success check meaningless.
+    local rcfile rc
+    rcfile="$(mktemp "${TMPDIR:-/tmp}/moodle-compose-rc.XXXXXX")"
+    ( "$MOODLE_DOCKER_DIR/bin/moodle-docker-compose" "$@"; printf '%s' "$?" >"$rcfile" ) |
+        grep -vE "$COMPOSE_TESTING_NOISE"
+    rc="$(cat "$rcfile" 2>/dev/null)"
+    rm -f "$rcfile"
+    return "${rc:-1}"
 }
 
 # Dispatches to compose_dev/compose_testing based on the instance's stored
@@ -491,6 +775,73 @@ require_testing_instance() {
 
 require_dev_instance() {
     [ "$CFG_MODE" = "dev" ] || die "This command requires a dev instance (instance '$CFG_NAME' is testing)."
+}
+
+
+# --- Test environment initialisation (testing instances) ---
+#
+# `moodle test` drives moodle-plugin-ci, which expects both test environments
+# to be installed already:
+#
+#   * PHPUnit - moodle-plugin-ci runs <moodle root>/vendor/bin/phpunit with
+#     <moodle root>/phpunit.xml and the t_ prefixed test site.
+#   * Behat   - the launcher (public/admin/tool/behat/cli/run.php) reads
+#     <$CFG->behat_dataroot>/behat/behat.yml. Without it, Behat dies with
+#     ConfigurationLoadingException "The requested config file does not exist".
+#
+# Both inits used to be fired blindly at `up` time and their exit status was
+# ignored, so a failure left an instance that looked ready but could not run
+# tests at all.
+
+# Install/refresh the Behat test site. `init.php` gates the install behind a
+# `util_single_run.php --diag` pre-check; when the Behat dataroot or database is
+# in a half-installed state that check aborts with "This is not a behat test
+# site!" and the install step is never reached. Dropping and reinstalling the
+# test site is the documented recovery, and is safe: the Behat dataroot and the
+# b_ prefixed tables exist for testing only.
+init_behat_environment() {
+    local root="$1"
+    local behat_cli
+    behat_cli="$(container_docroot)/admin/tool/behat/cli"
+
+    echo "Ensuring the Behat test environment ..."
+    if compose_testing exec -T -u www-data -w "$root" webserver \
+        php "$behat_cli/init.php" --disable-composer; then
+        return 0
+    fi
+
+    echo "Behat init did not complete; dropping and reinstalling the Behat test site ..."
+    compose_testing exec -T -u www-data -w "$root" webserver \
+        php "$behat_cli/util_single_run.php" --drop || true
+    if ! compose_testing exec -T -u www-data -w "$root" webserver \
+        php "$behat_cli/util_single_run.php" --install; then
+        die "Failed to install the Behat test site. Run manually:
+  moodle exec $CFG_NAME -- php $behat_cli/util_single_run.php --install"
+    fi
+    if ! compose_testing exec -T -u www-data -w "$root" webserver \
+        php "$behat_cli/util_single_run.php" --enable; then
+        die "Failed to enable the Behat test site. Run manually:
+  moodle exec $CFG_NAME -- php $behat_cli/util_single_run.php --enable"
+    fi
+    return 0
+}
+
+# Idempotent: install PHPUnit and Behat test environments if they are missing.
+# Cheap to call before every test run; the Moodle inits are no-ops when the
+# environment is already up to date.
+ensure_test_environments() {
+    local root="${1:-$(container_moodle_root)}"
+    local docroot
+    docroot="$(container_docroot)"
+
+    echo "Ensuring the PHPUnit test environment ..."
+    if ! compose_testing exec -T -u www-data -w "$root" webserver \
+        php "$docroot/admin/tool/phpunit/cli/init.php" --disable-composer; then
+        die "Failed to initialise the PHPUnit test environment. Run manually:
+  moodle exec $CFG_NAME -- php $docroot/admin/tool/phpunit/cli/init.php --disable-composer"
+    fi
+
+    init_behat_environment "$root"
 }
 
 
@@ -552,6 +903,7 @@ install_moodle_dev() {
     compose_dev exec -T -u www-data webserver php admin/cli/install.php \
         --non-interactive \
         --agree-license \
+        --allow-unstable \
         --wwwroot="$www" \
         --fullname="$CFG_NAME" \
         --shortname="$CFG_NAME" \
@@ -604,26 +956,49 @@ sync_one_plugin() {
     local container_path
     container_path="$(get_plugin_path "$tp")"
     local cid
-    cid="$(compose_testing ps -q webserver)"
-    [ -n "$cid" ] || die "Container not running for instance '$CFG_NAME'. Run 'moodle up $CFG_NAME' first."
+    # NB: `die` runs inside a command substitution here, so it only exits that
+    # subshell. Propagate the failure explicitly.
+    cid="$(instance_webserver_container)" || exit 1
     echo "Syncing $lp -> $container_path"
 
-    # Build a zip of the plugin tree on the host (excluding .git metadata),
-    # push the single zip into the container, and unzip it. This avoids
-    # docker cp's problems with .git permissions and tar's macOS xattr noise.
+    [ -d "$lp" ] || die "Plugin source directory not found: $lp"
+    command_exists zip || die "'zip' is required to sync plugins but was not found on PATH."
+
+    # Build a zip of the plugin tree on the host (excluding VCS metadata and
+    # AppleDouble/xattr noise), push the single archive into the container and
+    # unzip it there. This avoids docker cp's problems with .git permissions.
     local tmpzip
     tmpzip="$(mktemp /tmp/moodle-sync-XXXXXX.zip)"
     rm -f "$tmpzip"
-    (cd "$lp" && zip -q -r "$tmpzip" . -x "*.git*" ".moodle-plugin-ref")
+    if ! (cd "$lp" && zip -q -r -X "$tmpzip" . -x "*.git*" ".moodle-plugin-ref"); then
+        rm -f "$tmpzip"
+        die "Failed to archive $lp"
+    fi
 
     compose_testing exec -T -u www-data webserver rm -rf "$container_path"
     compose_testing exec -T -u www-data webserver mkdir -p "$container_path"
-    docker cp "$tmpzip" "$cid:/tmp/moodle-sync-plugin.zip"
-    compose_testing exec -T -u root webserver unzip -q -o /tmp/moodle-sync-plugin.zip -d "$container_path"
+    if ! docker cp "$tmpzip" "$cid:/tmp/moodle-sync-plugin.zip"; then
+        rm -f "$tmpzip"
+        die "Failed to copy the plugin archive into container $cid."
+    fi
+    if ! compose_testing exec -T -u root webserver unzip -q -o /tmp/moodle-sync-plugin.zip -d "$container_path"; then
+        compose_testing exec -T -u root webserver rm -f /tmp/moodle-sync-plugin.zip
+        rm -f "$tmpzip"
+        die "Failed to unpack the plugin archive into $container_path."
+    fi
     compose_testing exec -T -u root webserver rm -f /tmp/moodle-sync-plugin.zip
     compose_testing exec -T -u root webserver chown -R www-data:www-data "$container_path"
 
     rm -f "$tmpzip"
+
+    # Never leave an empty plugin directory behind: an empty target used to be
+    # reported as a successful sync.
+    local files
+    files="$(compose_testing exec -T -u www-data webserver find "$container_path" -type f 2>/dev/null | wc -l | tr -d '[:space:]')"
+    if [ -z "$files" ] || [ "$files" -eq 0 ]; then
+        die "Sync produced an empty directory: $container_path (source: $lp)."
+    fi
+    echo "  -> $container_path ($files files)"
 }
 
 
@@ -637,7 +1012,8 @@ Lifecycle
   up <name> -v <version> -p <port> [options]   create, or start/restart an existing instance
   down <name>                                   stop it
   destroy <name>                                down + delete volumes and instance state
-  ls [--json]                                    list all instances (table or JSON)
+  ls [--json] [--long]                           list all instances (table or JSON)
+  inspect <name> [--json]                       show detailed info about one instance
 
 Working with an instance
   exec <name> [--root] -- <cmd...>
@@ -717,10 +1093,24 @@ EOF
 
 usage_ls() {
     cat <<'EOF'
-Usage: moodle ls [--json]
+Usage: moodle ls [--json] [--long]
 
 List all instances: name, version, mode, port, status, plugins.
+With --long, also show created date, host size, database, and base image.
 With --json, output a JSON array of objects instead of the table.
+EOF
+}
+
+usage_inspect() {
+    cat <<'EOF'
+Usage: moodle inspect <name> [--json]
+
+Show detailed information about a single instance:
+name, version, mode, port, status, database, base/runtime images,
+PHP/Node versions, created/updated timestamps, plugins,
+and disk usage (host directory, Docker images, volumes).
+
+With --json, output a single JSON object.
 EOF
 }
 
@@ -1122,8 +1512,10 @@ up_testing() {
         if [ "${CFG_BIND:-0}" != "1" ]; then
             compose_testing exec -T -u root webserver chmod -R +x /var/www/html/vendor/bin
         fi
-        compose_testing exec -T -u www-data webserver php "$(container_docroot)/admin/tool/behat/cli/init.php" --disable-composer=1
-        compose_testing exec -T -u www-data webserver php "$(container_docroot)/admin/tool/phpunit/cli/init.php" --disable-composer=1
+        # Install the PHPUnit and Behat test sites. Their exit status is
+        # checked: a silent failure here leaves an instance that cannot run
+        # `moodle test` at all.
+        ensure_test_environments
     elif [ "$rebuild" = 1 ]; then
         echo "Rebuilding and starting testing instance '$CFG_NAME'..."
         compose_testing up -d --build
@@ -1166,16 +1558,27 @@ json_str() {
 }
 
 cmd_ls() {
-    local json=0
-    if [ "${1:-}" = "--json" ]; then
-        json=1
-        shift
-    fi
-
-    if [ $# -gt 0 ]; then
-        usage_ls
-        exit 1
-    fi
+    local json=0 long=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --json)
+            json=1
+            shift
+            ;;
+        --long)
+            long=1
+            shift
+            ;;
+        -h|--help)
+            usage_ls
+            exit 0
+            ;;
+        *)
+            usage_ls
+            exit 1
+            ;;
+        esac
+    done
 
     if [ $json -eq 1 ]; then
         local json_out="["
@@ -1205,6 +1608,15 @@ cmd_ls() {
             fi
             plugins_json+="]"
 
+            local created="unknown" updated="unknown" host_size="0" base_img="" runtime_img=""
+            if [ $long -eq 1 ]; then
+                created=$(format_date "${CFG_CREATED_AT:-$(instance_birth "$dir")}")
+                updated=$(format_date "$(instance_mtime "$dir/config.env")")
+                host_size=$(human_size "$(instance_dir_size "$name")")
+                base_img=$(instance_base_image "$name")
+                runtime_img=$(instance_runtime_image "$name")
+            fi
+
             if [ $first -eq 1 ]; then
                 first=0
             else
@@ -1215,6 +1627,14 @@ cmd_ls() {
             json_out+="\"mode\":\"$(json_str "$CFG_MODE")\","
             json_out+="\"port\":$(json_str "${CFG_PORT:-0}"),"
             json_out+="\"status\":\"$(json_str "$status")\","
+            if [ $long -eq 1 ]; then
+                json_out+="\"created\":\"$(json_str "$created")\","
+                json_out+="\"updated\":\"$(json_str "$updated")\","
+                json_out+="\"host_size\":\"$(json_str "$host_size")\","
+                json_out+="\"database\":\"$(json_str "${CFG_DB:-pgsql}")\","
+                json_out+="\"base_image\":\"$(json_str "$base_img")\","
+                json_out+="\"runtime_image\":\"$(json_str "$runtime_img")\","
+            fi
             json_out+="\"plugins\":$plugins_json}"
         done
         json_out+="]"
@@ -1222,24 +1642,228 @@ cmd_ls() {
         return 0
     fi
 
-    printf '%-14s %-9s %-9s %-6s %-9s %s\n' NAME VERSION MODE PORT STATUS PLUGINS
-    [ -d "$INSTANCES_DIR" ] || return 0
-    local dir name status plugins_str
-    for dir in "$INSTANCES_DIR"/*/; do
-        [ -d "$dir" ] || continue
-        name="$(basename "$dir")"
-        read_config "$name"
-        status="stopped"
-        if docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .; then
-            status="running"
-        fi
-        plugins_str=""
-        if [ ${#CFG_PLUGINS[@]} -gt 0 ]; then
-            plugins_str=$(printf '%s,' "${CFG_PLUGINS[@]}")
-            plugins_str="${plugins_str%,}"
-        fi
-        printf '%-14s %-9s %-9s %-6s %-9s %s\n' "$name" "$CFG_VERSION" "$CFG_MODE" "$CFG_PORT" "$status" "$plugins_str"
+    if [ $long -eq 1 ]; then
+        printf '%-14s %-9s %-9s %-6s %-9s %-20s %-6s %-12s %-30s %s\n' \
+            NAME VERSION MODE PORT STATUS CREATED 'SIZE' DB BASE_IMAGE PLUGINS
+        [ -d "$INSTANCES_DIR" ] || return 0
+        local dir name status plugins_str created host_size base_img
+        for dir in "$INSTANCES_DIR"/*/; do
+            [ -d "$dir" ] || continue
+            name="$(basename "$dir")"
+            read_config "$name"
+            status="stopped"
+            if docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .; then
+                status="running"
+            fi
+            plugins_str=""
+            if [ ${#CFG_PLUGINS[@]} -gt 0 ]; then
+                plugins_str=$(printf '%s,' "${CFG_PLUGINS[@]}")
+                plugins_str="${plugins_str%,}"
+            fi
+            created=$(format_date "${CFG_CREATED_AT:-$(instance_birth "$dir")}")
+            host_size=$(human_size "$(instance_dir_size "$name")")
+            base_img=$(instance_base_image "$name")
+            printf '%-14s %-9s %-9s %-6s %-9s %-20s %-6s %-12s %-30s %s\n' \
+                "$name" "$CFG_VERSION" "$CFG_MODE" "$CFG_PORT" "$status" "$created" "$host_size" \
+                "${CFG_DB:-pgsql}" "$base_img" "$plugins_str"
+        done
+    else
+        printf '%-14s %-9s %-9s %-6s %-9s %s\n' NAME VERSION MODE PORT STATUS PLUGINS
+        [ -d "$INSTANCES_DIR" ] || return 0
+        local dir name status plugins_str
+        for dir in "$INSTANCES_DIR"/*/; do
+            [ -d "$dir" ] || continue
+            name="$(basename "$dir")"
+            read_config "$name"
+            status="stopped"
+            if docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .; then
+                status="running"
+            fi
+            plugins_str=""
+            if [ ${#CFG_PLUGINS[@]} -gt 0 ]; then
+                plugins_str=$(printf '%s,' "${CFG_PLUGINS[@]}")
+                plugins_str="${plugins_str%,}"
+            fi
+            printf '%-14s %-9s %-9s %-6s %-9s %s\n' "$name" "$CFG_VERSION" "$CFG_MODE" "$CFG_PORT" "$status" "$plugins_str"
+        done
+    fi
+}
+
+cmd_inspect() {
+    local json=0
+    local NAME=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --json)
+            json=1
+            shift
+            ;;
+        -h|--help)
+            usage_inspect
+            exit 0
+            ;;
+        -*)
+            usage_inspect
+            exit 1
+            ;;
+        *)
+            if [ -z "$NAME" ]; then
+                NAME="$1"
+                shift
+            else
+                usage_inspect
+                exit 1
+            fi
+            ;;
+        esac
     done
+
+    if [ -z "$NAME" ]; then
+        usage_inspect
+        exit 1
+    fi
+
+    [ -d "$INSTANCES_DIR" ] || die "No instances directory: $INSTANCES_DIR"
+    if [ ! -f "$(state_dir "$NAME")/config.env" ]; then
+        local avail
+        avail=$(ls "$INSTANCES_DIR" 2>/dev/null | tr '\n' ' ')
+        die "No such instance: '$NAME'. Available: ${avail:-<none>}"
+    fi
+
+    read_config "$NAME"
+    local dir
+    dir="$(state_dir "$NAME")"
+
+    local status="stopped"
+    if docker ps -q -f "label=com.docker.compose.project=moodle-${NAME}" | grep -q .; then
+        status="running"
+    fi
+
+    load_profile "$CFG_VERSION"
+
+    local created_at="${CFG_CREATED_AT:-$(instance_birth "$dir")}"
+    local updated_at
+    updated_at=$(instance_mtime "$dir/config.env")
+    local created updated
+    created=$(format_date "$created_at")
+    updated=$(format_date "$updated_at")
+
+    local host_size_bytes host_size
+    host_size_bytes=$(instance_dir_size "$NAME")
+    host_size=$(human_size "$host_size_bytes")
+
+    local base_img runtime_img
+    base_img=$(instance_base_image "$NAME")
+    runtime_img=$(instance_runtime_image "$NAME")
+
+    local image_size_bytes image_size
+    image_size_bytes=$(instance_image_size "$NAME")
+    image_size=$(human_size "$image_size_bytes")
+
+    local volume_size_bytes volume_size volume_lines volume_note
+    volume_lines=$(instance_volume_sizes "$NAME")
+    volume_size_bytes=$(instance_volume_size "$NAME")
+    volume_size=$(human_size "$volume_size_bytes")
+    volume_note=""
+    if [ -z "$volume_lines" ]; then
+        volume_size="unknown"
+        volume_note="(no project volumes found; size unavailable)"
+    fi
+
+    local php="$PHP"
+    local node="$NODE_VERSION"
+    local db="${CFG_DB:-pgsql}"
+    local db_version=""
+    case "$db" in
+        pgsql) db_version="$PG" ;;
+        mysql) db_version="8" ;;
+        mariadb) db_version="11" ;;
+        mssql) db_version="2022-latest" ;;
+        oracle) db_version="latest" ;;
+    esac
+
+    local plugins_list=""
+    if [ ${#CFG_PLUGINS[@]} -gt 0 ]; then
+        plugins_list=$(printf '%s, ' "${CFG_PLUGINS[@]}")
+        plugins_list="${plugins_list%, }"
+    fi
+
+    if [ $json -eq 1 ]; then
+        local plugins_json="[" firstp=1 p
+        for p in "${CFG_PLUGINS[@]}"; do
+            [ $firstp -eq 1 ] && firstp=0 || plugins_json+=","
+            plugins_json+="\"$(json_str "$p")\""
+        done
+        plugins_json+="]"
+
+        local volumes_json="[" firstv=1 line vol_name vol_size
+        if [ -n "$volume_lines" ]; then
+            while IFS= read -r line; do
+                [ -z "$line" ] && continue
+                vol_name=$(echo "$line" | awk '{print $1}')
+                vol_size=$(echo "$line" | awk '{print $NF}')
+                [ $firstv -eq 1 ] && firstv=0 || volumes_json+=","
+                volumes_json+="{\"name\":\"$(json_str "$vol_name")\",\"size\":\"$(json_str "$vol_size")\"}"
+            done <<<"$volume_lines"
+        fi
+        volumes_json+="]"
+
+        echo "{"
+        echo "  \"name\": \"$(json_str "$NAME")\","
+        echo "  \"version\": \"$(json_str "$CFG_VERSION")\","
+        echo "  \"mode\": \"$(json_str "$CFG_MODE")\","
+        echo "  \"status\": \"$(json_str "$status")\","
+        echo "  \"port\": ${CFG_PORT:-0},"
+        echo "  \"database\": \"$(json_str "$db")\","
+        echo "  \"database_version\": \"$(json_str "$db_version")\","
+        echo "  \"php\": \"$(json_str "$php")\","
+        echo "  \"node\": \"$(json_str "$node")\","
+        echo "  \"base_image\": \"$(json_str "$base_img")\","
+        echo "  \"runtime_image\": \"$(json_str "$runtime_img")\","
+        echo "  \"created\": \"$(iso_date "$created_at")\","
+        echo "  \"updated\": \"$(iso_date "$updated_at")\","
+        echo "  \"host_size\": \"$(json_str "$host_size")\","
+        echo "  \"host_size_bytes\": $host_size_bytes,"
+        echo "  \"image_size\": \"$(json_str "$image_size")\","
+        echo "  \"image_size_bytes\": $image_size_bytes,"
+        echo "  \"volume_size\": \"$(json_str "$volume_size")\","
+        echo "  \"volume_size_bytes\": $volume_size_bytes,"
+        echo "  \"volumes\": $volumes_json,"
+        echo "  \"plugins\": $plugins_json,"
+        echo "  \"image_sharing_note\": \"Image totals count full image sizes; base layers are shared across instances using the same base/runtime image tags.\","
+        echo "  \"volume_sharing_note\": \"Volumes are per instance; reported sizes are best-effort estimates from 'docker system df'.\""
+        echo "}"
+        return 0
+    fi
+
+    echo "Name:          $NAME"
+    echo "Version:       $CFG_VERSION"
+    echo "Mode:          $CFG_MODE"
+    echo "Status:        $status"
+    echo "Port:          ${CFG_PORT:-0}"
+    echo "Database:      $db ($db_version)"
+    echo "Base image:    $base_img"
+    echo "Runtime image: $runtime_img"
+    echo "PHP:           $php"
+    echo "Node.js:       $node"
+    echo "Created:       $created"
+    echo "Updated:       $updated"
+    echo "Host size:     $host_size"
+    echo "Images size:   $image_size (shared base layers are reused across instances with the same tags)"
+    if [ -n "$volume_lines" ]; then
+        echo "Volumes size:  $volume_size (estimated from 'docker system df')"
+        echo "Volumes:"
+        while IFS= read -r line; do
+            printf '  %-60s %s\n' "$(echo "$line" | awk '{print $1}')" "$(echo "$line" | awk '{print $NF}')"
+        done <<<"$volume_lines"
+    else
+        echo "Volumes size:  $volume_size $volume_note"
+    fi
+    if [ -n "$plugins_list" ]; then
+        echo "Plugins (${#CFG_PLUGINS[@]}):   $plugins_list"
+    else
+        echo "Plugins:       none"
+    fi
 }
 
 cmd_exec() {
@@ -1335,8 +1959,7 @@ cmd_xdebug() {
 }
 
 cmd_check() {
-    echo "DEPRECATED: 'moodle check' is deprecated. Use 'moodle checklist' instead (it covers all the same checks except phpcs)."
-    echo "If you need phpcs specifically, use: moodle ci <name> -- phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex='TODO:' <plugin>"
+    echo "DEPRECATED: 'moodle check' is deprecated. Use 'moodle checklist' instead."
     echo ""
     if [ $# -lt 2 ]; then
         usage_check
@@ -1373,15 +1996,15 @@ cmd_check() {
     push_moodle_cs_xml
     local PLUGIN
     PLUGIN="$(get_plugin_path "$PLUGIN_ARG")"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci validate -n "$PLUGIN"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci mustache -n "$PLUGIN"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci savepoints -n "$PLUGIN"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phplint -n "$PLUGIN"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phpmd -n "$PLUGIN"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex="TODO:" "$PLUGIN"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phpdoc -n "$PLUGIN"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci grunt -n -t gherkinlint "$PLUGIN"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci grunt -n -t stylelint "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci validate -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci mustache -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci savepoints -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci phplint -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci phpmd -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci phpcs -n -s /var/www/moodle-cs.xml --todo-comment-regex="TODO:" "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci phpdoc -n "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci grunt -n -t gherkinlint "$PLUGIN"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci grunt -n -t stylelint "$PLUGIN"
 }
 
 cmd_checklist() {
@@ -1412,11 +2035,25 @@ cmd_test() {
     shift
     read_config "$NAME"
     require_testing_instance
+
+    # moodle-plugin-ci resolves everything from the Moodle *root*: it runs
+    # <root>/vendor/bin/phpunit (the composer vendor directory lives at the
+    # root, not in public/) and, for Behat, <public>/admin/tool/behat/cli/run.php
+    # with cwd <public>. Passing the docroot as -m made it look for
+    # public/vendor/bin/phpunit and public/config.php - hence the missing
+    # binary and the "config file does not exist" Behat failure.
+    local MOODLE_ROOT
+    MOODLE_ROOT="$(container_moodle_root)"
+
+    # `moodle test` must work on an instance that was not just created, so make
+    # sure both test sites exist before running anything.
+    ensure_test_environments "$MOODLE_ROOT"
+
     local plugin_arg PLUGIN
     for plugin_arg in "$@"; do
         PLUGIN="$(get_plugin_path "$plugin_arg")"
-        compose_testing exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci phpunit -n -m "$(container_docroot)" "$PLUGIN"
-        compose_testing exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci behat -n -m "$(container_docroot)" "$PLUGIN"
+        compose_testing exec -T -u www-data -w "$MOODLE_ROOT" webserver moodle-plugin-ci phpunit -n -m "$MOODLE_ROOT" "$PLUGIN"
+        compose_testing exec -T -u www-data -w "$MOODLE_ROOT" webserver moodle-plugin-ci behat -n -m "$MOODLE_ROOT" "$PLUGIN"
     done
 }
 
@@ -1434,7 +2071,7 @@ cmd_js() {
     if [ "$CFG_MODE" = "dev" ]; then
         compose_instance exec -T -u www-data -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" amd yui
     else
-        compose_instance exec -T -u www-data webserver moodle-plugin-ci grunt -n -t amd -t yui -m "$(container_docroot)" "$@" "$PLUGIN"
+        compose_instance exec -T -u www-data webserver moodle-plugin-ci grunt -n -t amd -t yui -m "$(container_moodle_root)" "$@" "$PLUGIN"
     fi
 }
 
@@ -1467,7 +2104,7 @@ cmd_ci() {
     read_config "$NAME"
     [ "${1:-}" = "--" ] && shift
     [ $# -ge 1 ] || die "Specify a moodle-plugin-ci command. See: moodle ci -h"
-    compose_instance exec -T -u www-data -w "$(container_docroot)" webserver moodle-plugin-ci "$@"
+    compose_instance exec -T -u www-data -w "$(container_moodle_root)" webserver moodle-plugin-ci "$@"
 }
 
 cmd_style() {
@@ -1484,7 +2121,7 @@ cmd_style() {
     if [ "$CFG_MODE" = "dev" ]; then
         compose_instance exec -T -u www-data -w /var/www/html webserver npx grunt --root="$(get_plugin_root "$PLUGIN_ARG")" css
     else
-        compose_instance exec -T -u www-data webserver moodle-plugin-ci grunt -n -t css -m "$(container_docroot)" "$@" "$PLUGIN"
+        compose_instance exec -T -u www-data webserver moodle-plugin-ci grunt -n -t css -m "$(container_moodle_root)" "$@" "$PLUGIN"
     fi
 }
 
