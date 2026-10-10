@@ -306,7 +306,9 @@ ensure_host() {
     local HOST="$1"
     local GAS_MASK_FILE="/Users/mattiabonzi/Library/Gas Mask/Local/Moodle versions - local.hst"
     local SYSTEM_HOSTS="/etc/hosts"
-    local ENTRY="127.0.0.1 $HOST"
+    # The IP belongs to the context that owns the instance: 127.0.0.1 for the
+    # local one, the remote machine's address otherwise.
+    local ENTRY="$(ctx_ip) $HOST"
 
     # Already in system hosts - all good
     if grep -qF "$HOST" "$SYSTEM_HOSTS"; then
