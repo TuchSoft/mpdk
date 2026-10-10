@@ -937,10 +937,13 @@ compose_testing() {
     # COMPOSE_TESTING_NOISE). Filter them, but keep the exit status of the
     # underlying command: a plain `cmd | grep -v` pipeline would report grep's
     # status instead, which makes every success check meaningless.
+    # --line-buffered: through a pipe grep would block-buffer its output, and a
+    # long run (a test suite, a detached job) would then print nothing until it
+    # ends.
     local rcfile rc
     rcfile="$(mktemp "${TMPDIR:-/tmp}/moodle-compose-rc.XXXXXX")"
     ( "$MOODLE_DOCKER_DIR/bin/moodle-docker-compose" "$@"; printf '%s' "$?" >"$rcfile" ) |
-        grep -vE "$COMPOSE_TESTING_NOISE"
+        grep --line-buffered -vE "$COMPOSE_TESTING_NOISE"
     rc="$(cat "$rcfile" 2>/dev/null)"
     rm -f "$rcfile"
     return "${rc:-1}"
