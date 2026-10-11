@@ -3533,6 +3533,7 @@ cell_job_args() {
     [ -n "${CELL_VIEWPORTS[$i]}" ] && CELL_JOB_ARGS+=(--capability "viewport=${CELL_VIEWPORTS[$i]}")
     [ -n "${CELL_CLASSES[$i]}" ] && CELL_JOB_ARGS+=(--capability "device=${CELL_CLASSES[$i]}")
     [ -n "${CELL_TYPES[$i]}" ] && CELL_JOB_ARGS+=(--capability "devicetype=${CELL_TYPES[$i]}")
+    [ -n "${CELL_DEVICES[$i]}" ] && CELL_JOB_ARGS+=(--capability "devicename=${CELL_DEVICES[$i]}")
     [ -n "${CELL_ENDPOINTS[$i]}" ] && CELL_JOB_ARGS+=(--capability "endpoint=${CELL_ENDPOINTS[$i]}")
     if [ -n "${CELL_EXTRAS[$i]}" ]; then
         # 'extra' is a whitespace separated list of further 'moodle test'
@@ -3911,6 +3912,7 @@ CAP_ENDPOINT=""
 CAP_CELL=""
 CAP_PROFILE=""
 CAP_DEVICETYPE=""    # pool device type: android | desktop-chrome | desktop-firefox
+CAP_DEVICENAME=""    # pool device name, as written in devices.conf
 CELL_ENV_ARGS=()     # '-e VAR=value' arguments for compose exec
 
 capability_reset() {
@@ -3923,6 +3925,7 @@ capability_reset() {
     CAP_CELL=""
     CAP_PROFILE=""
     CAP_DEVICETYPE=""
+    CAP_DEVICENAME=""
     CELL_ENV_ARGS=()
 }
 
@@ -3968,6 +3971,9 @@ capability_set() {
         android | desktop-chrome | desktop-firefox) CAP_DEVICETYPE="$value" ;;
         *) die "Invalid capability devicetype=$value: android, desktop-chrome or desktop-firefox." ;;
         esac
+        ;;
+    devicename | device-name)
+        CAP_DEVICENAME="$value"
         ;;
     endpoint | wd-host | wd_host)
         CAP_ENDPOINT="$value"
@@ -4172,13 +4178,13 @@ capability_wwwroot() {
     local host port
     port="$(instance_port_from_state "$CFG_NAME")" || return 1
     [ -n "$port" ] || return 1
-    # An Android emulator reaches the machine it runs on as 10.0.2.2, its own
-    # documented alias for that machine's loopback. That is exactly what this
-    # needs: the suite reaches an instance published on 127.0.0.1 without
-    # exposing the lab on the network. A device of another kind (a Windows VM,
-    # later) has its own route to the host and gets the context address.
+    # An Android emulator reaches this machine through adb's own channel, not
+    # through its network: capability_tunnel() forwards the device's loopback
+    # to the port the instance publishes here. Nothing is exposed on the
+    # network, and the device sees the instance as its own localhost, which is
+    # also the name the instance calls itself, so no redirect is involved.
     case "${CAP_DEVICETYPE:-}" in
-    android*) printf 'http://10.0.2.2:%s' "$port"; return 0 ;;
+    android*) printf 'http://localhost:%s' "$port"; return 0 ;;
     esac
     host="$(ctx_field "$MOODLE_CONTEXT" ssh-target)" || return 1
     host="${host##*@}"   # contexts store user@host: a browser wants the host alone
@@ -4198,6 +4204,32 @@ capability_json_payload() {
         "$(cap_json_str "$(capability_wd_host)")" \
         "$(capability_json_capabilities)" \
         "$extra"
+}
+
+# An Android emulator reaches the machine it runs on through adb's own channel,
+# not through its network: `adb reverse tcp:<port>` makes the device's loopback
+# reach the very port the instance publishes on this machine's loopback. That
+# keeps the lab off the network and needs no reachable address at all. The adb
+# serial of the device comes from the pool (serial= in devices.conf).
+capability_tunnel() {
+    local port file line serial adb
+    case "${CAP_DEVICETYPE:-}" in
+    android*) ;;
+    *) return 0 ;;
+    esac
+    port="$(instance_port_from_state "$CFG_NAME")" || return 1
+    [ -n "$port" ] || return 1
+    [ -n "${CAP_DEVICENAME:-}" ] || return 1
+    file="$(matrix_devices_path)"
+    line="$(grep -E "^${CAP_DEVICENAME}[[:space:]]*\|" "$file" 2>/dev/null | head -1)"
+    [ -n "$line" ] || return 1
+    serial="$(field_of "$line" serial 2>/dev/null || true)"
+    [ -n "$serial" ] || return 1
+    adb="${MOODLE_ADB:-}"
+    [ -n "$adb" ] || adb="$(command -v adb 2>/dev/null || true)"
+    [ -n "$adb" ] || adb="/home/mattia/android-sdk/platform-tools/adb"
+    [ -x "$adb" ] || return 1
+    "$adb" -s "$serial" reverse "tcp:$port" "tcp:$port" >/dev/null 2>&1
 }
 
 # Builds the environment a cell runs with: the cell identity for the suite, the
@@ -4221,8 +4253,8 @@ capability_build_env() {
     # the cause, so refuse the run here with the real reason instead.
     case "${CAP_DEVICETYPE:-}" in
     android*)
-        [ -n "$(capability_wwwroot || true)" ] ||
-            die "Cell '${CAP_CELL:-cell}': a '$CAP_DEVICETYPE' device runs outside the Docker network and cannot resolve the service name of instance '$CFG_NAME'. This context has no network address a browser outside Docker could use (the local context runs on 127.0.0.1). Run this cell against a remote context."
+        capability_tunnel ||
+            die "Cell '${CAP_CELL:-cell}': cannot forward the loopback of device '${CAP_DEVICENAME:-?}' to this machine (adb reverse tcp:<port>). Check that the device is in the pool with a serial= field and that adb is reachable (MOODLE_ADB). Without the forward the browser on the device cannot see instance '$CFG_NAME'."
         ;;
     esac
     if [ "$browser" = "chrome" ]; then
