@@ -1578,7 +1578,8 @@ Options for 'start':
                    'instance:<name>' and the device lock of a matrix cell as
                    'device:<name>'.
 
-Status: running | done | failed. 'failed' also covers a job whose runner
+Status: queued | running | done | failed. 'queued' is a job that is alive but
+still waiting for one of its locks. 'failed' also covers a job whose runner
 disappeared without recording an exit code (killed, or machine rebooted).
 
 The registry lives outside this repo, in $HOME/.moodle-jobs on the machine that
@@ -2476,17 +2477,25 @@ cmd_test() {
     local MOODLE_ROOT
     MOODLE_ROOT="$(container_moodle_root)"
 
+    # A capability run has to know two things before anything expensive happens:
+    # what environment it will run under, and whether the endpoint can serve that
+    # browser. Both are cheap, and refusing a browser that is not there must not
+    # cost two minutes of test-environment setup first.
+    local cell=0
+    if capability_enabled; then
+        cell=1
+        capability_preset
+        capability_build_env
+        capability_check_endpoint
+    fi
+
     # `moodle test` must work on an instance that was not just created, so make
     # sure both test sites exist before running anything.
     ensure_test_environments "$MOODLE_ROOT"
 
-    # A capability run needs a Behat profile of its own: prepared here, once,
-    # before any plugin is run.
-    local cell=0
-    if capability_enabled; then
-        cell=1
-        _cell_prepare
-    fi
+    # The cell's profile goes into the instance's config.php and has to be
+    # compiled into the generated configuration Behat is about to read.
+    [ "$cell" = 1 ] && _cell_behat_profile
 
     local plugin_arg rel PLUGIN
     for plugin_arg in "$@"; do
@@ -2807,17 +2816,35 @@ job_elapsed() {
     echo "$((to - from))"
 }
 
+# True while the loaded job is alive but has not begun its command yet: it is
+# waiting in the queue for the locks it was given. The runner drops
+# <id>.started as soon as it holds them, so this is a fact about the runner and
+# not a guess. A job with no locks is never 'queued'.
+job_is_queued() {
+    [ ${#JOB_LOCKS[@]} -gt 0 ] || return 1
+    [ -f "$(job_home)/$JOB_ID.started" ] && return 1
+    job_is_live
+}
+
 # Effective status of the loaded job: the outcome file once the command ended,
-# 'running' while the runner is alive, and 'failed' when the runner is gone
-# without having recorded anything (killed, or machine rebooted). Reporting
-# 'running' forever would be worse than an imprecise failure.
+# 'queued' while it waits for its locks, 'running' while the runner is alive,
+# and 'failed' when the runner is gone without having recorded anything (killed,
+# or machine rebooted). Reporting 'running' forever would be worse than an
+# imprecise failure.
 job_effective_status() {
     case "${JOB_STATUS:-}" in
-    done | failed) echo "$JOB_STATUS" ;;
-    *)
-        if job_is_live; then echo running; else echo failed; fi
+    done | failed)
+        echo "$JOB_STATUS"
+        return 0
         ;;
     esac
+    if ! job_is_live; then
+        echo failed
+    elif job_is_queued; then
+        echo queued
+    else
+        echo running
+    fi
 }
 
 # Starts the runner detached from this session, filling JOB_DETACH_MODE and
@@ -2886,36 +2913,6 @@ matrix_home() {
 # atomic on every filesystem this runs on, so two runners cannot both hold it.
 lock_dir() {
     echo "$(matrix_home)/locks/$(printf '%s' "$1" | sed 's/[^A-Za-z0-9_.-]/-/g').lock"
-}
-
-# Takes the lock <key>, waiting for it instead of running twice on the same
-# resource. A lock whose holder is gone (killed runner, reboot) is taken over,
-# so a dead job can never block the queue forever. Returns 1 on timeout.
-lock_wait() {
-    local key="$1" timeout="${2:-0}" dir pid waited=0
-    dir="$(lock_dir "$key")"
-    mkdir -p "$(dirname "$dir")" 2>/dev/null || return 1
-    while ! mkdir "$dir" 2>/dev/null; do
-        pid="$(cat "$dir/pid" 2>/dev/null || true)"
-        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-            echo "Lock '$key' was left behind by pid $pid: taking it over." >&2
-            rm -rf "$dir" 2>/dev/null || true
-            continue
-        fi
-        if [ "$timeout" -gt 0 ] && [ "$waited" -ge "$timeout" ]; then
-            return 1
-        fi
-        sleep 2
-        waited=$((waited + 2))
-    done
-    echo "$$" >"$dir/pid" 2>/dev/null || true
-    return 0
-}
-
-lock_release() {
-    local dir
-    dir="$(lock_dir "$1")"
-    rm -rf "$dir" 2>/dev/null || true
 }
 
 # Emits '<name>=( <q> <q> )' for the given values, with %q quoting, so a list can
@@ -3057,9 +3054,18 @@ finish() {
     echo "=== exit $rc at $(date '+%Y-%m-%d %H:%M:%S %z') ===" >>"$JOB_LOG"
 }
 
+# Say it in the log, not on our stdout: under systemd the runner's stdout goes
+# to the journal, and the whole point of the queue is that 'moodle job log' and
+# 'moodle matrix status' can show it.
+say() { echo "$*" >>"$JOB_LOG"; }
+
 # Take the locks this job was given, waiting for a busy one instead of running
 # beside the job that holds it. A lock whose holder has disappeared is taken
 # over: a killed runner must not block the queue for good.
+#
+# The order matters: instance first, then its devices. A job therefore never
+# waits for a device while holding something another job needs to get past the
+# instance lock, so the queue cannot deadlock.
 acquire_locks() {
     local d pid waited
     for d in "${JOB_LOCK_DIRS[@]}"; do
@@ -3067,17 +3073,19 @@ acquire_locks() {
         while ! mkdir "$d" 2>/dev/null; do
             pid="$(cat "$d/pid" 2>/dev/null || true)"
             if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-                echo "lock $d was left behind by pid $pid: taking it over"
+                say "lock $d was left behind by pid $pid: taking it over"
                 rm -rf "$d" 2>/dev/null || true
                 continue
             fi
-            [ "$waited" = 0 ] && echo "waiting for lock $d (held by pid ${pid:-?})"
+            [ "$waited" = 0 ] && say "queued: waiting for lock $d (held by pid ${pid:-?})"
             sleep 2
             waited=$((waited + 2))
         done
         echo "$$" >"$d/pid" 2>/dev/null || true
-        echo "lock taken: $d"
+        say "lock taken: $d"
     done
+    # A fact the status commands can read: the command is about to start.
+    : >"$JOB_HOME/$JOB_ID.started"
 }
 
 release_locks() {
@@ -3584,8 +3592,9 @@ cmd_matrix_run() {
 
     # Validate the whole matrix before starting anything: an unknown device or a
     # broken cells file must be a message now, not a run that half happened.
-    cells_expand
+    # The pool has to be loaded first: expanding a cell looks its device up in it.
     devices_load || true
+    cells_expand
 
     local run_id run_dir
     run_id="$(job_id_new)"
@@ -4296,6 +4305,9 @@ require_once($CFG->libdir . '/behat/classes/behat_command.php');
 require_once($CFG->libdir . '/behat/classes/behat_config_manager.php');
 behat_config_manager::update_config_file();
 PHP
+    # The exec runs as www-data inside the container: mktemp's 600 would be
+    # unreadable there, and php would answer "Could not open input file".
+    chmod 0644 "$tmp" || die "Cannot make $tmp readable."
     if ! compose_testing cp "$tmp" webserver:/tmp/moodle-cell-refresh.php >/dev/null; then
         rm -f "$tmp"
         die "Cannot put the Behat refresh script into instance '$CFG_NAME'."
@@ -4325,15 +4337,21 @@ Refusing to run: a suite that quietly runs under another profile is worse than n
     fi
 }
 
+# The profile a cell runs under: defined in the instance's config.php, then
+# compiled into the generated configuration Behat reads.
+_cell_behat_profile() {
+    _cell_ensure_config
+    _cell_refresh_behat_config
+    _cell_verify_behat_config
+}
+
 # Everything a capability run needs, in order: the endpoint must be able to
 # serve the browser, then the profile must exist, then Behat must see it.
 _cell_prepare() {
     capability_preset
     capability_build_env
     capability_check_endpoint
-    _cell_ensure_config
-    _cell_refresh_behat_config
-    _cell_verify_behat_config
+    _cell_behat_profile
 }
 
 cmd_ref() {
@@ -4704,12 +4722,23 @@ ctx_mirror_args() {
 # machine and rewrites the argument to where it landed there, so a matrix file
 # that lives under the mirrored home works against a remote context too. A file
 # outside that tree is left alone.
+#
+# Deliberately not copy_to_remote_mirror: that one syncs a *directory* (trailing
+# slash on the source) and would fail on a single file.
 ctx_mirror_file() {
-    local file="$1" remote
+    local file="$1" remote target remote_parent
     CTX_MIRRORED_FILE="$file"
     [ -f "$file" ] || return 0
     remote="$(ctx_mirror_path "$file")" || return 0
-    copy_to_remote_mirror "$file" "$remote" || return 1
+    target="$(ctx_field "$MOODLE_CONTEXT" ssh-target)"
+    command_exists rsync ||
+        die "'rsync' is required to mirror $file onto the docker context '$MOODLE_CONTEXT'. Install it, or copy that file there yourself."
+    remote_parent="$(dirname "$remote")"
+    echo "Mirroring on docker context '$MOODLE_CONTEXT': $file -> $target:$remote"
+    ssh -o BatchMode=yes "$target" "mkdir -p $(ctx_shell_quote "$remote_parent")" ||
+        die "Failed to create $remote_parent on $target (docker context '$MOODLE_CONTEXT')."
+    rsync -a -e "ssh -o BatchMode=yes" "$file" "$target:$remote" ||
+        die "Failed to copy $file to $target:$remote (docker context '$MOODLE_CONTEXT')."
     CTX_MIRRORED_FILE="$remote"
     return 0
 }
