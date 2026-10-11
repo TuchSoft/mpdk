@@ -4160,12 +4160,36 @@ capability_json_capabilities() {
     printf '{"extra_capabilities":{"moz:firefoxOptions":{%s}}}' "${inner%,}"
 }
 
+# The address a browser *outside* the Docker network must use for this instance,
+# or nothing when the cell's WebDriver lives inside that network (the instance's
+# own Selenium: the service name resolves there). Android emulators and Windows
+# VMs live outside it and cannot resolve Docker service names at all.
+capability_wwwroot() {
+    case "${CAP_DEVICETYPE:-}" in
+    android*) ;;
+    *) return 1 ;;
+    esac
+    local host port
+    host="$(ctx_field "$MOODLE_CONTEXT" ssh-target)" || return 1
+    host="${host##*@}"   # contexts store user@host: a browser wants the host alone
+    case "$host" in
+    '' | 127.0.0.1 | localhost) return 1 ;;
+    esac
+    port="$(instance_port_from_state "$CFG_NAME")" || return 1
+    [ -n "$port" ] || return 1
+    printf 'http://%s:%s' "$host" "$port"
+}
+
 capability_json_payload() {
-    printf '{"profile":"%s","browser":"%s","wd_host":"%s","capabilities":%s}' \
+    local extra="" wwwroot=""
+    wwwroot="$(capability_wwwroot || true)"
+    [ -n "$wwwroot" ] && extra=",\"wwwroot\":\"$(cap_json_str "$wwwroot")\""
+    printf '{"profile":"%s","browser":"%s","wd_host":"%s","capabilities":%s%s}' \
         "$(cap_json_str "$(capability_profile)")" \
         "$(cap_json_str "$(capability_browser)")" \
         "$(cap_json_str "$(capability_wd_host)")" \
-        "$(capability_json_capabilities)"
+        "$(capability_json_capabilities)" \
+        "$extra"
 }
 
 # Builds the environment a cell runs with: the cell identity for the suite, the
@@ -4184,6 +4208,15 @@ capability_build_env() {
         -e "MOODLE_BEHAT_DEFAULT_BROWSER=$browser"
     )
     [ -n "$CAP_DEVICE" ] && CELL_ENV_ARGS+=(-e "MOODLE_TEST_DEVICE=$CAP_DEVICE")
+    # A device outside the Docker network needs an address it can really reach.
+    # Without one the suite would stop on a DNS error that says nothing about
+    # the cause, so refuse the run here with the real reason instead.
+    case "${CAP_DEVICETYPE:-}" in
+    android*)
+        [ -n "$(capability_wwwroot || true)" ] ||
+            die "Cell '${CAP_CELL:-cell}': a '$CAP_DEVICETYPE' device runs outside the Docker network and cannot resolve the service name of instance '$CFG_NAME'. This context has no network address a browser outside Docker could use (the local context runs on 127.0.0.1). Run this cell against a remote context."
+        ;;
+    esac
     if [ "$browser" = "chrome" ]; then
         CELL_ENV_ARGS+=(-e "MOODLE_BEHAT_CHROME_CAPABILITIES=$php")
     else
@@ -4281,6 +4314,13 @@ if (($__mclijson = getenv('MOODLE_CLI_CELL')) !== false && $__mclijson !== '') {
             $__mcliprof['capabilities'] = $__mclicell['capabilities'];
         }
         $CFG->behat_profiles[(string)$__mclicell['profile']] = $__mcliprof;
+        // A browser that runs outside the Docker network (an Android emulator,
+        // a Windows VM) cannot resolve the service name this instance normally
+        // uses, so such a cell carries the address it can really reach.
+        // Desktop cells have no such key and keep the instance's own value.
+        if (!empty($__mclicell['wwwroot'])) {
+            $CFG->behat_wwwroot = (string)$__mclicell['wwwroot'];
+        }
         unset($__mclijson, $__mclicell, $__mcliprof);
     }
 }
