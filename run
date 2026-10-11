@@ -3455,6 +3455,7 @@ cells_expand() {
     CELL_UAS=()
     CELL_VIEWPORTS=()
     CELL_CLASSES=()
+    CELL_TYPES=()
     CELL_ENDPOINTS=()
     CELL_EXTRAS=()
     [ -f "$file" ] || die "No cells file at $file (see: moodle matrix -h)."
@@ -3508,8 +3509,10 @@ Add it there, or drop the 'device' field to use the instance's own selenium."
         CELL_VIEWPORTS+=("$viewport")
         CELL_CLASSES+=("$cls")
         if [ -n "$idx" ]; then
+            CELL_TYPES+=("${DEV_TYPES[$idx]}")
             CELL_ENDPOINTS+=("${DEV_ENDPOINTS[$idx]}")
         else
+            CELL_TYPES+=("")
             CELL_ENDPOINTS+=("")
         fi
         CELL_EXTRAS+=("$extra")
@@ -3529,6 +3532,7 @@ cell_job_args() {
     [ -n "${CELL_UAS[$i]}" ] && CELL_JOB_ARGS+=(--capability "ua=${CELL_UAS[$i]}")
     [ -n "${CELL_VIEWPORTS[$i]}" ] && CELL_JOB_ARGS+=(--capability "viewport=${CELL_VIEWPORTS[$i]}")
     [ -n "${CELL_CLASSES[$i]}" ] && CELL_JOB_ARGS+=(--capability "device=${CELL_CLASSES[$i]}")
+    [ -n "${CELL_TYPES[$i]}" ] && CELL_JOB_ARGS+=(--capability "devicetype=${CELL_TYPES[$i]}")
     [ -n "${CELL_ENDPOINTS[$i]}" ] && CELL_JOB_ARGS+=(--capability "endpoint=${CELL_ENDPOINTS[$i]}")
     if [ -n "${CELL_EXTRAS[$i]}" ]; then
         # 'extra' is a whitespace separated list of further 'moodle test'
@@ -3906,6 +3910,7 @@ CAP_BROWSER=""
 CAP_ENDPOINT=""
 CAP_CELL=""
 CAP_PROFILE=""
+CAP_DEVICETYPE=""    # pool device type: android | desktop-chrome | desktop-firefox
 CELL_ENV_ARGS=()     # '-e VAR=value' arguments for compose exec
 
 capability_reset() {
@@ -3917,6 +3922,7 @@ capability_reset() {
     CAP_ENDPOINT=""
     CAP_CELL=""
     CAP_PROFILE=""
+    CAP_DEVICETYPE=""
     CELL_ENV_ARGS=()
 }
 
@@ -3957,11 +3963,17 @@ capability_set() {
             ;;
         esac
         ;;
+    devicetype | device-type)
+        case "$value" in
+        android | desktop-chrome | desktop-firefox) CAP_DEVICETYPE="$value" ;;
+        *) die "Invalid capability devicetype=$value: android, desktop-chrome or desktop-firefox." ;;
+        esac
+        ;;
     endpoint | wd-host | wd_host)
         CAP_ENDPOINT="$value"
         ;;
     *)
-        die "Unknown capability '$key'. Known: ua, viewport, browser, device, endpoint. See: moodle test -h"
+        die "Unknown capability '$key'. Known: ua, viewport, browser, device, devicetype, endpoint. See: moodle test -h"
         ;;
     esac
 }
@@ -4078,16 +4090,24 @@ cap_php_join() {
 }
 
 capability_php_capabilities() {
-    local parts=()
+    local parts=() goog=""
     if [ "$(capability_browser)" = "chrome" ]; then
         [ -n "$CAP_UA" ] && parts+=("'--user-agent=$(cap_php_str "$CAP_UA")'")
         [ -n "$CAP_VIEWPORT" ] &&
             parts+=("'--window-size=${CAP_VIEWPORT%x*},${CAP_VIEWPORT#*x}'")
-        [ ${#parts[@]} -gt 0 ] || {
+        # Chrome on an Android emulator is not a binary ChromeDriver can launch
+        # by itself: without androidPackage it answers "cannot find Chrome
+        # binary". Desktop devices never carry this key, so nothing changes for
+        # them. See: moodle matrix -h, devices.conf.
+        [ "${CAP_DEVICETYPE#android}" != "$CAP_DEVICETYPE" ] &&
+            goog="'androidPackage' => 'com.android.chrome'"
+        [ ${#parts[@]} -gt 0 ] &&
+            goog="'args' => [$(cap_php_join "${parts[@]}")]${goog:+, $goog}"
+        [ -n "$goog" ] || {
             echo '[]'
             return 0
         }
-        echo "['extra_capabilities' => ['goog:chromeOptions' => ['args' => [$(cap_php_join "${parts[@]}")]]]]"
+        echo "['extra_capabilities' => ['goog:chromeOptions' => [$goog]]]"
         return 0
     fi
     if [ -n "$CAP_VIEWPORT" ]; then
@@ -4111,11 +4131,18 @@ capability_json_capabilities() {
         [ -n "$CAP_UA" ] && args="$args\"--user-agent=$(cap_json_str "$CAP_UA")\","
         [ -n "$CAP_VIEWPORT" ] &&
             args="$args\"--window-size=${CAP_VIEWPORT%x*},${CAP_VIEWPORT#*x}\","
-        [ -n "$args" ] || {
+        # Chrome on an Android emulator needs androidPackage, or ChromeDriver
+        # answers "cannot find Chrome binary". Desktop devices never carry it.
+        local android="" goog=""
+        [ "${CAP_DEVICETYPE#android}" != "$CAP_DEVICETYPE" ] &&
+            android='"androidPackage":"com.android.chrome"'
+        [ -n "$args" ] && goog="\"args\":[${args%,}]"
+        [ -n "$android" ] && goog="${goog:+$goog,}$android"
+        [ -n "$goog" ] || {
             printf '{}'
             return 0
         }
-        printf '{"extra_capabilities":{"goog:chromeOptions":{"args":[%s]}}}' "${args%,}"
+        printf '{"extra_capabilities":{"goog:chromeOptions":{%s}}}' "$goog"
         return 0
     fi
     if [ -n "$CAP_VIEWPORT" ]; then
