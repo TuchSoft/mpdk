@@ -4338,6 +4338,16 @@ cell_config_block() {
 // had are left untouched. With the variable unset, nothing here has any effect.
 if (($__mclijson = getenv('MOODLE_CLI_CELL')) !== false && $__mclijson !== '') {
     $__mclicell = json_decode($__mclijson, true);
+    // A payload the CLI meant to write but which cannot be read is a defect on
+    // the CLI side, never something to ignore: a suite that runs without its
+    // cell profile reports failures that have nothing to do with the code
+    // under test, and the reason is invisible.
+    if (!is_array($__mclicell)) {
+        throw new \coding_exception('moodle CLI: MOODLE_CLI_CELL is not valid JSON, so the per-run Behat cell cannot be defined. Refusing to run without it.');
+    }
+    if (empty($__mclicell['profile'])) {
+        throw new \coding_exception('moodle CLI: MOODLE_CLI_CELL has no profile, so the per-run Behat cell cannot be defined. Refusing to run without it.');
+    }
     if (is_array($__mclicell) && !empty($__mclicell['profile'])) {
         if (empty($CFG->behat_profiles) || !is_array($CFG->behat_profiles)) {
             $CFG->behat_profiles = [];
@@ -4371,26 +4381,40 @@ PHP
 # next to the old one and renamed over it, so a half-written config is never
 # read by a running container.
 _cell_ensure_config() {
-    local root file tmp
+    local root file tmp blk
     root="$(instance_moodle_root_host)"
     file="$root/config.php"
     [ -f "$file" ] ||
         die "No config.php for instance '$CFG_NAME' ($file): create the instance with 'moodle up' first."
 
+    # The block is written to a file of its own so it can be compared byte for
+    # byte: an instance created before a change to the block must get the new
+    # one, and a run that changes nothing must not rewrite config.php.
+    blk="$file.block.$$"
+    cell_config_block >"$blk" || { rm -f "$blk"; die "Cannot build the cell block for $file."; }
+
+    tmp="$file.cell.$$"
     if grep -qF "$CELL_CONFIG_MARKER" "$file"; then
+        # Drop the old block: it was appended after everything else, so keep
+        # what comes before the marker (including the final require of
+        # lib/setup.php) and append the current block.
+        awk -v m="$CELL_CONFIG_MARKER" 'index($0, m) { exit } { print }' "$file" >"$tmp" ||
+            { rm -f "$tmp" "$blk"; die "Cannot rewrite $file without its old cell block."; }
+        cat "$blk" >>"$tmp" || { rm -f "$tmp" "$blk"; die "Cannot append the cell block to $file."; }
+        if cmp -s "$file" "$tmp"; then
+            rm -f "$tmp" "$blk"
+            return 0
+        fi
+        mv -f "$tmp" "$file" || { rm -f "$tmp" "$blk"; die "Cannot replace $file."; }
+        rm -f "$blk"
+        echo "Updated the per-run Behat cell block in $file."
         return 0
     fi
 
-    tmp="$file.cell.$$"
-    cp -p "$file" "$tmp" || die "Cannot write next to $file."
-    if ! cell_config_block >>"$tmp"; then
-        rm -f "$tmp"
-        die "Cannot append the cell block to $file."
-    fi
-    if ! mv -f "$tmp" "$file"; then
-        rm -f "$tmp"
-        die "Cannot replace $file."
-    fi
+    cp -p "$file" "$tmp" || { rm -f "$tmp" "$blk"; die "Cannot write next to $file."; }
+    cat "$blk" >>"$tmp" || { rm -f "$tmp" "$blk"; die "Cannot append the cell block to $file."; }
+    mv -f "$tmp" "$file" || { rm -f "$tmp" "$blk"; die "Cannot replace $file."; }
+    rm -f "$blk"
     echo "Added the per-run Behat cell block to $file (inert without a cell)."
 }
 
