@@ -4170,13 +4170,21 @@ capability_wwwroot() {
     *) return 1 ;;
     esac
     local host port
+    port="$(instance_port_from_state "$CFG_NAME")" || return 1
+    [ -n "$port" ] || return 1
+    # An Android emulator reaches the machine it runs on as 10.0.2.2, its own
+    # documented alias for that machine's loopback. That is exactly what this
+    # needs: the suite reaches an instance published on 127.0.0.1 without
+    # exposing the lab on the network. A device of another kind (a Windows VM,
+    # later) has its own route to the host and gets the context address.
+    case "${CAP_DEVICETYPE:-}" in
+    android*) printf 'http://10.0.2.2:%s' "$port"; return 0 ;;
+    esac
     host="$(ctx_field "$MOODLE_CONTEXT" ssh-target)" || return 1
     host="${host##*@}"   # contexts store user@host: a browser wants the host alone
     case "$host" in
     '' | 127.0.0.1 | localhost) return 1 ;;
     esac
-    port="$(instance_port_from_state "$CFG_NAME")" || return 1
-    [ -n "$port" ] || return 1
     printf 'http://%s:%s' "$host" "$port"
 }
 
