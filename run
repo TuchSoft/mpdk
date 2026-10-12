@@ -1277,8 +1277,14 @@ Matrices (one suite, several simulated environments)
   matrix run <name> <plugin...> [--cells <file>]   one detached run per cell
   matrix status [<run-id>]                         cells, device, state, outcome
 
+The park (what this machine can run - instances, devices, and what is not here)
+  fleet [--json]                                 one declaration per machine, with
+                                                 the reason for everything left out
+
 Meta
   init | selfupdate | availablehost
+  selfcheck                              is the CLI code on the target the code here?
+                                         (exit 0 aligned, 1 misaligned; --sync deploys)
 
 Global options (any command, in any position)
   --docker-context <name>       run the command on the machine that owns <name>
@@ -1465,6 +1471,15 @@ Options:
                         MOODLE_TEST_CELL (and used as the Behat profile name),
                         so tests can tell which platform they are running on.
 
+A capability run also cleans up after the runs before it: an endpoint holds one
+session at a time, so a session left open by a run that was interrupted (job
+aborted, machine rebooted, ssh session killed) makes the next run fail on a
+busy endpoint with an error that looks like a problem of the suite. Before the
+suite starts, the sessions the endpoint still holds are closed and named in the
+log. A session of another *live* run of this CLI is left alone (it is marked,
+loudly), and an endpoint that cannot be asked is a warning, never a stop.
+MOODLE_WD_KEEP_SESSIONS=1 turns the whole step off.
+
 Global options:
       --docker-context <name>    Run the tests on that machine instead (see contexts.conf)
 EOF
@@ -1614,10 +1629,23 @@ as a detached job, so a long matrix survives the terminal and the ssh session
            Behat configuration and its single Behat test site, so overlapping
            them would be a silently wrong run. A cell that needs a device takes
            that device's lock and waits for it (which is what the pool is for).
-           Failures of the *launch* (unknown device, missing browser at the
-           endpoint, missing cell file) are reported before anything runs.
-  status   one table: cell, device, state, outcome, duration - plus the state of
-           the device pool. The exit code is always 0: read the table.
+           Before its suite starts, a cell closes the WebDriver sessions the
+           endpoint still holds: one session at a time is all an endpoint has
+           (a ChromeDriver takes one per device), so a run that was aborted
+           halfway would otherwise make the next cell fail on a busy endpoint.
+           Each closed session is named in the job log.
+           A cell this machine cannot run (its device is not in the pool, the
+           pool entry has no browser or no endpoint) is kept, listed as skipped
+           with the reason, and does not stop the other cells. A broken cells
+           file (a line with no cell name, a bad viewport or browser) still
+           stops the whole run, as it always did.
+  status   one table: cell, device, state, verdict, duration - one reason line
+           per cell and a final count. The verdict is read off the job *log*,
+           not off the exit code: pass (exit 0 and at least one scenario really
+           executed), fail (a non-zero exit, or an exit 0 that ran no scenario
+           at all), skip (the cell never ran: the device, the endpoint or the
+           browser refused it), pending (still running or queued). The exit code
+           is always 0: read the table.
   cells    print the expanded cells and stop.
   devices  print the device pool.
 
@@ -1639,6 +1667,48 @@ Examples:
   moodle --docker-context z420 matrix run learnflow-1 theme/learnflow
   moodle --docker-context z420 matrix status
   moodle matrix devices
+EOF
+}
+
+
+usage_fleet() {
+    cat <<'EOF'
+Usage: moodle fleet [--json]
+
+One command that declares what this machine can run, in the open, so nobody has
+to ask two commands and guess the rest. It answers three questions, about the
+machine that owns the context you chose:
+
+  INSTANCES   which ones exist, whether they are up, their mode (dev or testing)
+              and therefore whether they can run the suite. Only a *testing*
+              instance can: 'moodle test' refuses a dev one. Every instance that
+              cannot run it gets the reason, none is left blank.
+  DEVICES     the pool of this machine (devices.conf): name, type, browser,
+              lock state (free / in use) and what each device is able to serve.
+  NOT HERE    what is not available on this machine, and why. Two kinds, told
+              apart on purpose: what is missing by decision and will not be
+              implemented here (macOS / Safari), and what this machine's pool
+              simply has no device for. Neither is an error: they are declared
+              so that they are not mistaken for something broken.
+
+Nothing is started and no WebDriver session is opened: the command reads the
+instance registry, devices.conf and the pool locks. It does not prove that an
+endpoint answers - that is what a run's per-cell verdict is for, in
+'moodle matrix status'.
+
+Options:
+      --json         the same declaration as JSON, for another program
+  -h, --help         Show this help
+
+Global options:
+      --docker-context <name>    which machine to declare (see contexts.conf).
+                                 The instances and the device pool read are
+                                 that machine's own: both files are per-machine.
+
+Examples:
+  moodle fleet
+  moodle --docker-context z420 fleet
+  moodle --docker-context z420 fleet --json
 EOF
 }
 
@@ -2487,6 +2557,7 @@ cmd_test() {
         capability_preset
         capability_build_env
         capability_check_endpoint
+        capability_reap_sessions
     fi
 
     # `moodle test` must work on an instance that was not just created, so make
@@ -3014,6 +3085,10 @@ cmd_job_start() {
         echo '# the outcome (<id>.rc) behind when it ends, whatever ends it.'
         echo '# Kept next to the job: replay it by hand with  bash <id>.sh'
         printf 'JOB_ID=%q\n' "$id"
+        # The command this runner starts can be asked about the job it belongs
+        # to: a cell that cleans up after an interrupted run names the job in
+        # its log (the WebDriver marker of 'moodle test').
+        printf 'export JOB_ID\n'
         printf 'JOB_HOME=%q\n' "$home"
         printf 'JOB_LOG=%q\n' "$log"
         printf 'JOB_RC=%q\n' "$rc_file"
@@ -3362,6 +3437,197 @@ matrix_latest_run() {
     printf '%s' "$last"
 }
 
+# --- Truthful cells: an exit code is not an outcome ---------------------------
+#
+# A cell's exit code alone says almost nothing. Two real ways of getting a green
+# job that ran nothing at all, both seen in this lab:
+#
+#   * moodle-plugin-ci prints "No Behat features to run, free pass!" and exits 0
+#     when the plugin it was given has no feature files;
+#   * Behat can die before it loads a single scenario (a step file with a
+#     `defined('MOODLE_INTERNAL') || die();` guard does exactly that) and leave
+#     an exit 0 with no summary at all.
+#
+# In both cases the cell is green and the suite has verified nothing, which is
+# worse than a red cell: whoever reads the matrix takes a decision on it. So the
+# outcome is read off the *log*, where the suite writes its own counts:
+#
+#   * PASS  - exit 0 and at least one scenario executed;
+#   * FAIL  - exit 0 with no scenario (or no counts at all), or a non-zero exit;
+#   * SKIP  - the runner refused to start the cell (device, endpoint, browser),
+#             or the cell was skipped before starting: the suite never ran, and
+#             that is not a failure of the suite.
+#
+# Every cell gets one of those four, and a reason line. Never an empty outcome.
+
+# Reads the Behat and PHPUnit summaries out of a job log. The *last* one wins: a
+# log can carry more than one suite (a plugin list, a re-run) and the outcome of
+# the cell is the one at the bottom. Sets:
+#   LOG_SCENARIOS / LOG_STEPS  - executed Behat scenarios and steps ('' = the log
+#                                does not say, 0 = it says zero)
+#   LOG_TESTS                  - PHPUnit tests, when the log reports them
+#   LOG_SUMMARY                - the line the counts were read from
+log_summary_scan() {
+    local log="$1" line
+    LOG_SCENARIOS=""
+    LOG_STEPS=""
+    LOG_TESTS=""
+    LOG_SUMMARY=""
+    [ -f "$log" ] || return 0
+    while IFS= read -r line; do
+        case "$line" in
+        [0-9]*" scenario"*)
+            LOG_SCENARIOS="${line%%[!0-9]*}"
+            LOG_SUMMARY="$line"
+            ;;
+        "No scenarios"*)
+            LOG_SCENARIOS=0
+            LOG_SUMMARY="$line"
+            ;;
+        [0-9]*" step"*)
+            LOG_STEPS="${line%%[!0-9]*}"
+            ;;
+        "No steps"*)
+            LOG_STEPS=0
+            ;;
+        "Tests:"*)
+            LOG_TESTS="$(printf '%s' "${line#Tests: }" | sed 's/,.*//')"
+            ;;
+        esac
+    done <"$log"
+    return 0
+}
+
+# The refusal marker the runner writes in the log when it stops a cell before
+# the suite starts ('moodle: cell refused: <reason>'). Prints the reason, or
+# nothing. A refusal is not a failure: the suite never ran.
+log_refusal() {
+    local log="$1" line
+    [ -f "$log" ] || return 0
+    line="$(grep -m1 '^moodle: cell refused: ' "$log" 2>/dev/null || true)"
+    [ -n "$line" ] || return 0
+    printf '%s' "${line#moodle: cell refused: }"
+}
+
+# A short, readable digest of why a job failed. The CLI's own errors
+# ('Error: ...') come first: they are the reason the run stopped.
+log_failure_digest() {
+    local log="$1" line
+    [ -f "$log" ] || {
+        printf 'the job has no log'
+        return 0
+    }
+    line="$(grep -m1 '^Error: ' "$log" 2>/dev/null || true)"
+    if [ -n "$line" ]; then
+        printf '%s' "${line#Error: }"
+        return 0
+    fi
+    if [ -n "${LOG_SUMMARY:-}" ]; then
+        printf '%s' "$LOG_SUMMARY"
+        return 0
+    fi
+    printf 'the suite reported a failure; see %s' "$log"
+}
+
+# cell_verdict <job-id> <recorded-skip-reason>
+# Fills CELL_VERDICT (pass|fail|skip|pending) and CELL_WHY (always non-empty).
+cell_verdict() {
+    local job_id="$1" recorded="${2:-}" state refusal
+
+    CELL_VERDICT=""
+    CELL_WHY=""
+
+    if [ -n "$recorded" ]; then
+        CELL_VERDICT="skip"
+        CELL_WHY="$recorded"
+        return 0
+    fi
+
+    if ! job_load "$job_id"; then
+        CELL_VERDICT="skip"
+        CELL_WHY="job '$job_id' is not in the job registry ($(job_home)): the cell ran on another machine, or the registry was cleaned"
+        return 0
+    fi
+
+    state="$(job_effective_status)"
+    case "$state" in
+    queued)
+        CELL_VERDICT="pending"
+        CELL_WHY="queued: waiting for its lock, the suite has not started yet"
+        return 0
+        ;;
+    running)
+        CELL_VERDICT="pending"
+        CELL_WHY="running: the suite is still going, there is no outcome yet"
+        return 0
+        ;;
+    esac
+
+    # A refusal is found in the log, before anything else: the runner said why it
+    # would not run, and that must not be reported as a failure of the suite.
+    refusal="$(log_refusal "$JOB_LOG")"
+    if [ -n "$refusal" ]; then
+        CELL_VERDICT="skip"
+        CELL_WHY="$refusal"
+        return 0
+    fi
+
+    log_summary_scan "$JOB_LOG"
+
+    if [ "$state" = failed ]; then
+        CELL_VERDICT="fail"
+        CELL_WHY="exit ${JOB_EXIT:--}: $(log_failure_digest "$JOB_LOG")"
+        return 0
+    fi
+
+    # From here the job exited 0. That is only a pass if the log shows the suite
+    # really executed something.
+    case "$LOG_SCENARIOS" in
+    "")
+        CELL_VERDICT="fail"
+        CELL_WHY="exit 0 but no scenario ran: the log has no '<n> scenarios' summary, so the Behat suite never reported anything ('No Behat features to run, free pass!' and a silent death of the run look identical)"
+        [ -n "$LOG_TESTS" ] && CELL_WHY="$CELL_WHY (the log does report $LOG_TESTS PHPUnit tests)"
+        ;;
+    0)
+        CELL_VERDICT="fail"
+        CELL_WHY="exit 0 but 0 scenarios were executed: nothing matched (empty suite, tags that select nothing), so the cell verified nothing"
+        ;;
+    *)
+        case "$LOG_SUMMARY" in
+        *fail* | *Fail*)
+            CELL_VERDICT="fail"
+            CELL_WHY="exit 0 but the suite reports failures: $LOG_SUMMARY"
+            ;;
+        *)
+            CELL_VERDICT="pass"
+            CELL_WHY="ran $LOG_SCENARIOS scenarios${LOG_STEPS:+, $LOG_STEPS steps}"
+            [ -n "$LOG_TESTS" ] && CELL_WHY="$CELL_WHY, $LOG_TESTS PHPUnit tests"
+            ;;
+        esac
+        ;;
+    esac
+    return 0
+}
+
+# The word that goes in the VERDICT column, and the prefix of the reason line.
+verdict_word() {
+    case "$1" in
+    pass) printf 'PASS' ;;
+    fail) printf 'FAIL' ;;
+    skip) printf 'SKIP' ;;
+    *) printf 'pending' ;;
+    esac
+}
+
+verdict_reason_prefix() {
+    case "$1" in
+    pass) printf 'ok: ' ;;
+    fail) printf 'why: ' ;;
+    skip) printf 'skipped: ' ;;
+    *) printf 'waiting: ' ;;
+    esac
+}
+
 trim() {
     local s="$1"
     s="${s#"${s%%[![:space:]]*}"}"
@@ -3446,6 +3712,18 @@ device_index() {
 # Expands the cells file into the CELL_* arrays. Everything is validated here,
 # before a single job starts, so a typo in the file is a message and not a cell
 # that quietly ran under another environment.
+#
+# Two kinds of problem are told apart on purpose:
+#   * a broken *file* (a line with no cell name, a viewport that is not WxH, a
+#     browser that is neither firefox nor chrome) stops the run with an error,
+#     as it always did: it is a typo in a config that is edited by hand;
+#   * a cell this *machine* cannot run (its device is not in the pool, the pool
+#     entry has no browser or no endpoint, the endpoint's type is not one this
+#     CLI drives) does not stop anything: the cell is kept, marked in
+#     CELL_SKIPS, and 'matrix status' reports it as skipped with the reason.
+#     devices.conf is per-machine, so "the device is not here" is a normal
+#     state of the farm, not a broken cells file. It must not make the other
+#     cells disappear, and it must not be silently absent either.
 cells_expand() {
     local file line
     file="$(matrix_cells_path)"
@@ -3458,11 +3736,12 @@ cells_expand() {
     CELL_TYPES=()
     CELL_ENDPOINTS=()
     CELL_EXTRAS=()
+    CELL_SKIPS=()
     [ -f "$file" ] || die "No cells file at $file (see: moodle matrix -h)."
 
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in '' | '#'*) continue ;; esac
-        local id browser ua viewport device extra cls idx
+        local id browser ua viewport device extra cls idx skip
         id="$(first_field "$line")"
         [ -n "$id" ] ||
             die "A line of $file has no cell name: [$line]."
@@ -3481,20 +3760,30 @@ cells_expand() {
 
         cls=""
         idx=""
+        skip=""
         if [ -n "$device" ]; then
-            idx="$(device_index "$device")" ||
-                die "Cell '$id': no device '$device' in the pool ($(matrix_devices_path)).
-Add it there, or drop the 'device' field to use the instance's own selenium."
-            case "${DEV_TYPES[$idx]}" in
-            android* | desktop-*) ;;
-            *) die "Device '$device': type='${DEV_TYPES[$idx]}' is not one of android, desktop-chrome, desktop-firefox (pool: $(matrix_devices_path))." ;;
-            esac
-            [ -n "${DEV_BROWSERS[$idx]}" ] ||
-                die "Device '$device' has no browser= in the pool ($(matrix_devices_path))."
-            [ -n "${DEV_ENDPOINTS[$idx]}" ] ||
-                die "Device '$device' has no endpoint= in the pool ($(matrix_devices_path))."
-            cls="$(device_class "${DEV_TYPES[$idx]}")"
-            [ -n "$browser" ] || browser="${DEV_BROWSERS[$idx]}"
+            if ! idx="$(device_index "$device")"; then
+                idx=""
+                skip="device '$device' is not in the device pool of this machine ($(matrix_devices_path))"
+            else
+                case "${DEV_TYPES[$idx]}" in
+                android* | desktop-*) ;;
+                *)
+                    skip="device '$device': type='${DEV_TYPES[$idx]}' is not one of android, desktop-chrome, desktop-firefox (pool: $(matrix_devices_path))"
+                    idx=""
+                    ;;
+                esac
+                if [ -z "$skip" ] && [ -z "${DEV_BROWSERS[$idx]}" ]; then
+                    skip="device '$device' has no browser= in the pool ($(matrix_devices_path))"
+                fi
+                if [ -z "$skip" ] && [ -z "${DEV_ENDPOINTS[$idx]}" ]; then
+                    skip="device '$device' has no endpoint= in the pool ($(matrix_devices_path))"
+                fi
+                if [ -z "$skip" ]; then
+                    cls="$(device_class "${DEV_TYPES[$idx]}")"
+                    [ -n "$browser" ] || browser="${DEV_BROWSERS[$idx]}"
+                fi
+            fi
         fi
         [ -n "$browser" ] || browser="firefox"
         case "$browser" in
@@ -3516,6 +3805,7 @@ Add it there, or drop the 'device' field to use the instance's own selenium."
             CELL_ENDPOINTS+=("")
         fi
         CELL_EXTRAS+=("$extra")
+        CELL_SKIPS+=("$skip")
     done <"$file"
 
     [ ${#CELL_IDS[@]} -gt 0 ] || die "The cells file $file has no cells (every line is blank or a comment)."
@@ -3626,11 +3916,27 @@ cmd_matrix_run() {
     echo "Devices: $(matrix_devices_path)"
     echo ""
 
-    local i id device browser job_args job_id job_out
+    # Cell rows: id, device, browser, job id, and the reason when the cell was
+    # skipped before starting. Tab separated; a cell id, a device name, a job id
+    # and a reason never contain a tab. '-' fills the fields a skipped cell has
+    # no value for, so the row keeps its columns.
+    local i id device browser job_args job_id job_out skipped=0
     for i in "${!CELL_IDS[@]}"; do
         id="${CELL_IDS[$i]}"
         device="${CELL_DEVICES[$i]}"
         browser="${CELL_BROWSERS[$i]}"
+
+        # A cell this machine cannot run is not started at all, and it is not
+        # dropped either: it goes in the run with its reason, so 'matrix status'
+        # reports it as skipped instead of not showing it.
+        if [ -n "${CELL_SKIPS[$i]}" ]; then
+            printf '%s\t%s\t%s\t%s\t%s\n' \
+                "$id" "${device:--}" "$browser" "-" "${CELL_SKIPS[$i]}" >>"$run_dir/cells.tsv"
+            printf '  %-20s %-16s %-8s skipped: %s\n' \
+                "$id" "${device:--}" "$browser" "${CELL_SKIPS[$i]}"
+            skipped=$((skipped + 1))
+            continue
+        fi
 
         # One job per cell, started detached, so a long matrix survives the
         # terminal and the ssh session. The locks are what make the parallel
@@ -3642,15 +3948,25 @@ cmd_matrix_run() {
         job_args+=("${CELL_JOB_ARGS[@]}")
 
         if ! job_out="$(cmd_job_start "${job_args[@]}")"; then
-            die "Could not start the job for cell '$id'."
+            printf '%s\t%s\t%s\t%s\t%s\n' \
+                "$id" "${device:--}" "$browser" "-" "the job for this cell could not be started ('moodle job start' failed; its error is above)" >>"$run_dir/cells.tsv"
+            printf '  %-20s %-16s %-8s %s\n' "$id" "${device:--}" "$browser" "not started"
+            skipped=$((skipped + 1))
+            continue
         fi
         job_id="$(printf '%s\n' "$job_out" | awk '/^Job started:/ { print $3 }')"
-        [ -n "$job_id" ] || die "Could not read the job id of cell '$id' (got: $job_out)"
+        [ -n "$job_id" ] ||
+            die "Could not read the job id of cell '$id' (got: $job_out)"
         # '-' for "no device" and not an empty field: a tab is IFS whitespace, so
         # 'read' collapses two tabs in a row and the row would shift by one.
-        printf '%s\t%s\t%s\t%s\n' "$id" "${device:--}" "$browser" "$job_id" >>"$run_dir/cells.tsv"
+        printf '%s\t%s\t%s\t%s\t%s\n' \
+            "$id" "${device:--}" "$browser" "$job_id" "-" >>"$run_dir/cells.tsv"
         printf '  %-20s %-16s %-8s %s\n' "$id" "${device:--}" "$browser" "$job_id"
     done
+    if [ "$skipped" -gt 0 ]; then
+        echo ""
+        echo "$skipped cell(s) skipped before starting: see the reason above, and below."
+    fi
 
     echo ""
     echo "Every cell runs detached. Watch them with:"
@@ -3717,27 +4033,46 @@ cmd_matrix_status() {
     printf '%-10s %s\n' "Devices" "${RUN_DEVICES_FILE:--}"
     echo ""
 
-    printf '%-22s %-16s %-8s %-8s %-8s %-10s %s\n' CELL DEVICE BROWSER STATE OUTCOME DURATION JOB
-    local id device browser job_id state outcome dur
-    while IFS="$(printf '\t')" read -r id device browser job_id; do
+    printf '%-22s %-16s %-8s %-8s %-8s %-10s %s\n' CELL DEVICE BROWSER STATE VERDICT DURATION JOB
+    local id device browser job_id recskip state dur
+    local n_pass=0 n_fail=0 n_skip=0 n_pending=0
+    while IFS="$(printf '\t')" read -r id device browser job_id recskip; do
         [ -n "$id" ] || continue
-        if job_load "$job_id"; then
+        [ "$recskip" = "-" ] && recskip=""
+        cell_verdict "$job_id" "$recskip"
+        if [ -n "$recskip" ]; then
+            state="-"
+            dur="-"
+            job_id="-"
+        elif [ -n "${JOB_ID:-}" ]; then
             state="$(job_effective_status)"
             dur="$(job_duration "$(job_elapsed)")"
-            case "$state" in
-            done) outcome="exit ${JOB_EXIT:-0}" ;;
-            failed) outcome="exit ${JOB_EXIT:--}" ;;
-            *) outcome="-" ;;
-            esac
-            [ "$state" = failed ] && [ -z "${JOB_EXIT:-}" ] && outcome="no exit code"
+            # A refused cell has a job that ended non-zero, but 'failed' would
+            # read as a failure of the suite: name what really happened.
+            [ "$CELL_VERDICT" = skip ] && [ "$state" = failed ] && state="refused"
         else
             state="missing"
-            outcome="job not in the registry"
             dur="-"
         fi
+        case "$CELL_VERDICT" in
+        pass) n_pass=$((n_pass + 1)) ;;
+        fail) n_fail=$((n_fail + 1)) ;;
+        skip) n_skip=$((n_skip + 1)) ;;
+        *) n_pending=$((n_pending + 1)) ;;
+        esac
         printf '%-22s %-16s %-8s %-8s %-8s %-10s %s\n' \
-            "$id" "${device:--}" "${browser:--}" "$state" "$outcome" "$dur" "$job_id"
+            "$id" "${device:--}" "${browser:--}" "$state" \
+            "$(verdict_word "$CELL_VERDICT")" "$dur" "$job_id"
+        printf '  %s%s\n' "$(verdict_reason_prefix "$CELL_VERDICT")" "$CELL_WHY"
     done <"$run_dir/cells.tsv"
+
+    # One line that says what the run as a whole is worth. A cell is never
+    # counted twice, and a cell with no outcome yet is counted as pending
+    # instead of being quietly mixed into the others.
+    echo ""
+    printf 'Verdict: %d passed, %d failed, %d skipped, %d pending (of %d cell(s))\n' \
+        "$n_pass" "$n_fail" "$n_skip" "$n_pending" \
+        "$((n_pass + n_fail + n_skip + n_pending))"
 
     # The pool, with what is busy right now. This is what tells two Android cells
     # apart: one emulator, one session, so one of them is waiting on a lock.
@@ -3797,11 +4132,16 @@ cmd_matrix_cells() {
     cells_expand
     printf 'Cells file: %s\n' "$(matrix_cells_path)"
     printf '%-22s %-16s %-8s %s\n' CELL DEVICE BROWSER "MOODLE TEST ARGUMENTS"
-    local i
+    local i note
     for i in "${!CELL_IDS[@]}"; do
         cell_job_args "$i"
+        # A cell this machine cannot run is still listed here: 'matrix cells' is
+        # a picture of the file, and a cell that vanishes from it would be the
+        # same lie 'matrix status' no longer tells.
+        note=""
+        [ -n "${CELL_SKIPS[$i]}" ] && note="  [SKIPPED: ${CELL_SKIPS[$i]}]"
         printf '%-22s %-16s %-8s %s\n' \
-            "${CELL_IDS[$i]}" "${CELL_DEVICES[$i]:--}" "${CELL_BROWSERS[$i]}" "${CELL_JOB_ARGS[*]}"
+            "${CELL_IDS[$i]}" "${CELL_DEVICES[$i]:--}" "${CELL_BROWSERS[$i]}" "${CELL_JOB_ARGS[*]}$note"
     done
 }
 
@@ -3840,6 +4180,382 @@ cmd_matrix_devices() {
             "${DEV_NAMES[$i]}" "${DEV_TYPES[$i]}" "${DEV_BROWSERS[$i]}" \
             "${DEV_ENDPOINTS[$i]}" "$state" "${DEV_NOTES[$i]}"
     done
+}
+
+# --- The declared park (R7) ---------------------------------------------------
+#
+# 'moodle fleet' answers one question for whoever is about to use this machine:
+# what can I use, what can I not use, and why. It exists because the two commands
+# that each know half of it ('moodle ls' for the instances, 'moodle matrix
+# devices' for the pool) do not say the part that matters most: whether an
+# instance can actually run the suite, and what is simply not here.
+#
+# Three deliberate choices:
+#
+#   * it starts nothing. It reads the instance registry, devices.conf and the
+#     pool locks; it never starts a container and never opens a WebDriver
+#     session. So 'free' means "no cell holds the device's lock right now" and
+#     not "the endpoint was just seen answering" - and the command says that
+#     itself, in its own output, instead of leaving the reader to assume more.
+#   * it hides no gap. Everything it knows to be missing is printed, because a
+#     missing line reads as "that works" to whoever consults it.
+#   * it is always the machine that speaks. A remote context is delegated over
+#     SSH, so instances, devices.conf and locks are read where the containers
+#     are: the declaration is never this machine's guess about another.
+
+# The device types this CLI drives: the same three cells_expand() accepts. A
+# device whose type is not one of them is declared unusable, not skipped.
+FLEET_DEVICE_TYPES="android desktop-chrome desktop-firefox"
+
+# What a device of the given type is able to serve, in one line. Kept beside
+# device_class() so that the same three types mean the same thing in both places.
+fleet_serves() {
+    case "$1" in
+    android | android-*) printf 'Chrome on a real Android device (an emulator: one session at a time)' ;;
+    desktop-firefox) printf 'a desktop Firefox session (a real Gecko browser)' ;;
+    desktop-chrome) printf 'a desktop Chrome session (a real Chrome, not a user agent)' ;;
+    *) printf 'nothing this CLI drives: type '\''%s'\'' is not one of %s' "$1" "$FLEET_DEVICE_TYPES" ;;
+    esac
+}
+
+# The lock state of one device, in one short word for the table: free, busy, or
+# stale. The lock is a directory holding the holder's pid (see acquire_locks), so
+# 'busy' is a real holder and 'stale' is a lock somebody left behind - the next
+# cell takes it over instead of waiting for it. Two functions rather than one
+# with a separator, so that no parsing is involved.
+fleet_lock_state() {
+    local dir pid
+    dir="$(lock_dir "device:$1")"
+    if [ ! -d "$dir" ]; then
+        printf 'free'
+        return 0
+    fi
+    pid="$(cat "$dir/pid" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        printf 'busy'
+    else
+        printf 'stale'
+    fi
+}
+
+# The sentence that goes under the device line, empty when there is nothing to
+# explain. A bare "in use" would make an abandoned run look like a busy device.
+fleet_lock_note() {
+    local dir pid
+    dir="$(lock_dir "device:$1")"
+    [ -d "$dir" ] || return 0
+    pid="$(cat "$dir/pid" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        printf 'lock held by pid %s' "$pid"
+    else
+        printf 'lock left by pid %s, which is gone: the next cell takes it over' "${pid:-?}"
+    fi
+}
+
+# moodle fleet [--json]
+cmd_fleet() {
+    local json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --json)
+            json=1
+            ;;
+        -h | --help)
+            usage_fleet
+            exit 0
+            ;;
+        *)
+            die "Unknown option for 'fleet': $1 (see: moodle fleet -h)"
+            ;;
+        esac
+        shift
+    done
+
+    local machine devices_file
+    machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+    devices_file="$(matrix_devices_path)"
+
+    # --- the instances, and whether each one can run the suite ---
+    FLEET_I_NAME=()
+    FLEET_I_MODE=()
+    FLEET_I_VERSION=()
+    FLEET_I_PORT=()
+    FLEET_I_UP=()
+    FLEET_I_SUITE=()
+    FLEET_I_WHY=()
+    local dir name i mode version port up suite why
+    if [ -d "$INSTANCES_DIR" ]; then
+        for dir in "$INSTANCES_DIR"/*/; do
+            [ -d "$dir" ] || continue
+            name="$(basename "$dir")"
+            if [ ! -f "$dir/config.env" ]; then
+                # An instance directory with no config.env is one 'moodle up'
+                # cannot start: named and told apart here rather than dropped in
+                # silence.
+                FLEET_I_NAME+=("$name")
+                FLEET_I_MODE+=("-")
+                FLEET_I_VERSION+=("-")
+                FLEET_I_PORT+=("-")
+                FLEET_I_UP+=("no")
+                FLEET_I_SUITE+=("no")
+                FLEET_I_WHY+=("this name has a directory but no config.env: a leftover, not an instance the CLI can start")
+                continue
+            fi
+            read_config "$name"
+            mode="${CFG_MODE:-?}"
+            version="${CFG_VERSION:-?}"
+            port="${CFG_PORT:-?}"
+            up="no"
+            if docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .; then
+                up="yes"
+            fi
+            suite="no"
+            why=""
+            if [ "$up" = "yes" ] && [ "$mode" = "testing" ]; then
+                suite="YES"
+                why="mode=testing and the instance is up: 'moodle test $name <plugin>' runs phpunit and behat here"
+            elif [ "$mode" != "testing" ] && [ "$up" = "yes" ]; then
+                why="mode=$mode, and the suite runs only on a testing instance ('moodle test' refuses a $mode one)"
+            elif [ "$mode" != "testing" ]; then
+                why="the instance is down, and mode=$mode: 'moodle up $name' would not change that - the suite runs only on a testing instance"
+            else
+                why="the instance is down ('moodle up $name')"
+            fi
+            FLEET_I_NAME+=("$name")
+            FLEET_I_MODE+=("$mode")
+            FLEET_I_VERSION+=("$version")
+            FLEET_I_PORT+=("$port")
+            FLEET_I_UP+=("$up")
+            FLEET_I_SUITE+=("$suite")
+            FLEET_I_WHY+=("$why")
+        done
+    fi
+
+    # --- the device pool of this machine ---
+    FLEET_D_NAME=()
+    FLEET_D_TYPE=()
+    FLEET_D_BROWSER=()
+    FLEET_D_ENDPOINT=()
+    FLEET_D_STATE=()
+    FLEET_D_LOCK=()
+    FLEET_D_SERVES=()
+    FLEET_D_NOTE=()
+    local pool_exists=0 pool_loaded=0
+    [ -f "$devices_file" ] && pool_exists=1
+    if [ "$pool_exists" = 1 ] && devices_load && [ ${#DEV_NAMES[@]} -gt 0 ]; then
+        pool_loaded=1
+        for i in $(seq 0 $((${#DEV_NAMES[@]} - 1))); do
+            FLEET_D_NAME+=("${DEV_NAMES[$i]}")
+            FLEET_D_TYPE+=("${DEV_TYPES[$i]}")
+            FLEET_D_BROWSER+=("${DEV_BROWSERS[$i]}")
+            FLEET_D_ENDPOINT+=("${DEV_ENDPOINTS[$i]}")
+            FLEET_D_STATE+=("$(fleet_lock_state "${DEV_NAMES[$i]}")")
+            FLEET_D_LOCK+=("$(fleet_lock_note "${DEV_NAMES[$i]}")")
+            FLEET_D_SERVES+=("$(fleet_serves "${DEV_TYPES[$i]}")")
+            FLEET_D_NOTE+=("${DEV_NOTES[$i]}")
+        done
+    fi
+
+    # --- what is not available here, and why ---
+    #
+    # Two kinds in one list, kept apart by 'kind' so a reader can tell a decision
+    # (do not chase it) from a gap in this machine's configuration (add a line
+    # if you want it).
+    FLEET_N_WHAT=()
+    FLEET_N_KIND=()
+    FLEET_N_WHY=()
+
+    # (a) by decision. The same on every machine of this farm, and the one a
+    # reader is most likely to go looking for, so it is named in full.
+    FLEET_N_WHAT+=("macOS / Safari")
+    FLEET_N_KIND+=("by decision")
+    FLEET_N_WHY+=("not implemented, and not to be implemented on these machines: macOS cannot be virtualised here, so there is no Safari to drive. Safari is covered by the real Mac acting as a Selenium node (safaridriver), never by a simulated one. A cell that asks for Safari is not a supported cell.")
+
+    # (b) derived from this machine's pool: a type this CLI drives that has no
+    # device here, and the pool file itself when there is none.
+    if [ "$pool_exists" = 0 ]; then
+        FLEET_N_WHAT+=("the device pool itself")
+        FLEET_N_KIND+=("not on this machine")
+        FLEET_N_WHY+=("there is no $devices_file here: this machine has no device at all, so every cell that names one is skipped. 'moodle matrix -h' shows what a pool line looks like.")
+    else
+        if [ "$pool_loaded" = 0 ]; then
+            FLEET_N_WHAT+=("the device pool itself")
+            FLEET_N_KIND+=("empty on this machine")
+            FLEET_N_WHY+=("$devices_file exists but holds no device line (every line is blank or a comment): every cell that names a device is skipped.")
+        fi
+        local t hit
+        for t in $FLEET_DEVICE_TYPES; do
+            hit=0
+            if [ ${#DEV_TYPES[@]} -gt 0 ]; then
+                for i in $(seq 0 $((${#DEV_TYPES[@]} - 1))); do
+                    case "${DEV_TYPES[$i]}" in
+                    "$t" | "$t"-*) hit=1 ;;
+                    esac
+                done
+            fi
+            if [ "$hit" = 0 ]; then
+                FLEET_N_WHAT+=("device type '$t'")
+                FLEET_N_KIND+=("not in this pool")
+                FLEET_N_WHY+=("no device with type='$t' in $devices_file: a cell that names one is SKIPPED with this reason - it does not fail, and it does not stop the other cells. Add such an endpoint to $devices_file on this machine to offer it.")
+            fi
+        done
+    fi
+
+    # --- counts, used by both printers ---
+    local n_inst=${#FLEET_I_NAME[@]}
+    local n_dev=${#FLEET_D_NAME[@]}
+    local n_gone=${#FLEET_N_WHAT[@]}
+    local n_can=0 n_free=0 n_busy=0 n_dec=0 names=""
+    # Every loop over an array is guarded on a non-zero count: 'seq 0 -1' is an
+    # empty range on GNU seq and two bogus numbers on the BSD one of the Mac.
+    if [ "$n_inst" -gt 0 ]; then
+        for i in $(seq 0 $((n_inst - 1))); do
+            if [ "${FLEET_I_SUITE[$i]}" = "YES" ]; then
+                n_can=$((n_can + 1))
+                names="${names}${names:+, }${FLEET_I_NAME[$i]}"
+            fi
+        done
+    fi
+    if [ "$n_dev" -gt 0 ]; then
+        for i in $(seq 0 $((n_dev - 1))); do
+            if [ "${FLEET_D_STATE[$i]}" = "free" ]; then
+                n_free=$((n_free + 1))
+            else
+                n_busy=$((n_busy + 1))
+            fi
+        done
+    fi
+    if [ "$n_gone" -gt 0 ]; then
+        for i in $(seq 0 $((n_gone - 1))); do
+            [ "${FLEET_N_KIND[$i]}" = "by decision" ] && n_dec=$((n_dec + 1))
+        done
+    fi
+
+    # ================= JSON =================
+    if [ "$json" = 1 ]; then
+        printf '{\n'
+        printf '  "machine": "%s",\n' "$(json_str "$machine")"
+        printf '  "context": "%s",\n' "$(json_str "$MOODLE_CONTEXT")"
+        printf '  "instances_dir": "%s",\n' "$(json_str "$INSTANCES_DIR")"
+        printf '  "devices_file": "%s",\n' "$(json_str "$devices_file")"
+        printf '  "rule": "%s",\n' "$(json_str "only a testing instance can run the suite; a dev instance cannot")"
+        printf '  "instances": ['
+        for i in $(seq 0 $((n_inst - 1))); do
+            [ "$n_inst" -gt 0 ] || break
+            [ "$i" -gt 0 ] && printf ','
+            printf '\n    {"name": "%s", "version": "%s", "mode": "%s", "port": "%s", "up": "%s", "can_run_suite": %s, "reason": "%s"}' \
+                "$(json_str "${FLEET_I_NAME[$i]}")" "$(json_str "${FLEET_I_VERSION[$i]}")" \
+                "$(json_str "${FLEET_I_MODE[$i]}")" "$(json_str "${FLEET_I_PORT[$i]}")" \
+                "$(json_str "${FLEET_I_UP[$i]}")" \
+                "$([ "${FLEET_I_SUITE[$i]}" = "YES" ] && echo true || echo false)" \
+                "$(json_str "${FLEET_I_WHY[$i]}")"
+        done
+        [ "$n_inst" -gt 0 ] && printf '\n  '
+        printf '],\n'
+        printf '  "devices": ['
+        for i in $(seq 0 $((n_dev - 1))); do
+            [ "$n_dev" -gt 0 ] || break
+            [ "$i" -gt 0 ] && printf ','
+            printf '\n    {"name": "%s", "type": "%s", "browser": "%s", "endpoint": "%s", "state": "%s", "lock": "%s", "serves": "%s", "note": "%s"}' \
+                "$(json_str "${FLEET_D_NAME[$i]}")" "$(json_str "${FLEET_D_TYPE[$i]}")" \
+                "$(json_str "${FLEET_D_BROWSER[$i]}")" "$(json_str "${FLEET_D_ENDPOINT[$i]}")" \
+                "$(json_str "${FLEET_D_STATE[$i]}")" "$(json_str "${FLEET_D_LOCK[$i]}")" \
+                "$(json_str "${FLEET_D_SERVES[$i]}")" "$(json_str "${FLEET_D_NOTE[$i]}")"
+        done
+        [ "$n_dev" -gt 0 ] && printf '\n  '
+        printf '],\n'
+        printf '  "not_available": ['
+        for i in $(seq 0 $((n_gone - 1))); do
+            [ "$n_gone" -gt 0 ] || break
+            [ "$i" -gt 0 ] && printf ','
+            printf '\n    {"what": "%s", "kind": "%s", "reason": "%s"}' \
+                "$(json_str "${FLEET_N_WHAT[$i]}")" "$(json_str "${FLEET_N_KIND[$i]}")" \
+                "$(json_str "${FLEET_N_WHY[$i]}")"
+        done
+        [ "$n_gone" -gt 0 ] && printf '\n  '
+        printf '],\n'
+        printf '  "summary": {"instances": %d, "instances_can_run_suite": %d, "devices": %d, "devices_free": %d, "devices_in_use": %d, "not_available": %d, "not_available_by_decision": %d}\n' \
+            "$n_inst" "$n_can" "$n_dev" "$n_free" "$n_busy" "$n_gone" "$n_dec"
+        printf '}\n'
+        return 0
+    fi
+
+    # ================= human =================
+    echo "moodle fleet - what this machine can run, and what it cannot"
+    printf '  machine:  %s\n' "$machine"
+    printf '  context:  %s\n' "$MOODLE_CONTEXT"
+    printf '  reads:    %s (instances), %s (device pool), %s (pool locks)\n' \
+        "$INSTANCES_DIR" "$devices_file" "$(matrix_home)/locks"
+    echo "  rule:     only a *testing* instance runs the suite ('moodle test' refuses a dev one)"
+    echo ""
+
+    echo "INSTANCES ($n_inst)"
+    if [ "$n_inst" -eq 0 ]; then
+        echo "  none under $INSTANCES_DIR: there is no instance on this machine"
+    else
+        printf '  %-16s %-8s %-5s %-6s %-4s %-6s %s\n' NAME MODE VER PORT UP SUITE WHY
+        if [ "$n_inst" -gt 0 ]; then
+            for i in $(seq 0 $((n_inst - 1))); do
+                printf '  %-16s %-8s %-5s %-6s %-4s %-6s %s\n' \
+                    "${FLEET_I_NAME[$i]}" "${FLEET_I_MODE[$i]}" "${FLEET_I_VERSION[$i]}" \
+                    "${FLEET_I_PORT[$i]}" "${FLEET_I_UP[$i]}" "${FLEET_I_SUITE[$i]}" "${FLEET_I_WHY[$i]}"
+            done
+        fi
+    fi
+    echo ""
+
+    echo "DEVICES - the pool of this machine ($n_dev)"
+    if [ "$pool_loaded" = 0 ]; then
+        if [ "$pool_exists" = 0 ]; then
+            echo "  no pool file at $devices_file: no device on this machine"
+        else
+            echo "  $devices_file holds no device line: no device on this machine"
+        fi
+    else
+        printf '  %-16s %-16s %-8s %-6s %s\n' NAME TYPE BROWSER STATE ENDPOINT
+        local detail
+        for i in $(seq 0 $((n_dev - 1))); do
+            printf '  %-16s %-16s %-8s %-6s %s\n' \
+                "${FLEET_D_NAME[$i]}" "${FLEET_D_TYPE[$i]}" "${FLEET_D_BROWSER[$i]}" \
+                "${FLEET_D_STATE[$i]}" "${FLEET_D_ENDPOINT[$i]}"
+            detail=""
+            [ -n "${FLEET_D_LOCK[$i]}" ] && detail="${FLEET_D_LOCK[$i]} | "
+            detail="${detail}serves: ${FLEET_D_SERVES[$i]}"
+            [ -n "${FLEET_D_NOTE[$i]}" ] && detail="${detail} | note: ${FLEET_D_NOTE[$i]}"
+            printf '      %s\n' "$detail"
+        done
+    fi
+    echo ""
+
+    echo "NOT AVAILABLE, DECLARED INSTEAD OF LEFT TO GUESS ($n_gone)"
+    local any_derived=0
+    for i in $(seq 0 $((n_gone - 1))); do
+        [ "$n_gone" -gt 0 ] || break
+        printf '  %-22s %s\n' "${FLEET_N_KIND[$i]}" "${FLEET_N_WHAT[$i]}"
+        printf '      %s\n' "${FLEET_N_WHY[$i]}"
+        [ "${FLEET_N_KIND[$i]}" != "by decision" ] && any_derived=1
+    done
+    if [ "$any_derived" = 0 ]; then
+        echo "  (every device type this CLI drives - $FLEET_DEVICE_TYPES - has a device in this machine's pool)"
+    fi
+    echo ""
+
+    echo "WHAT THIS COMMAND DOES NOT CHECK"
+    echo "  Nothing is started and no WebDriver session is opened. 'free' means that no cell holds"
+    echo "  the device's lock right now, not that the endpoint was seen answering: whether a device"
+    echo "  really serves its browser is what a run reports, per cell, in 'moodle matrix status'."
+    echo ""
+
+    echo "VERDICT"
+    if [ "$n_can" -eq 0 ]; then
+        printf '  %d instance(s), none of which can run the suite now.\n' "$n_inst"
+    else
+        printf '  %d instance(s), %d of which can run the suite now: %s.\n' "$n_inst" "$n_can" "$names"
+    fi
+    printf '  %d device(s) in the pool of this machine: %d free, %d in use.\n' "$n_dev" "$n_free" "$n_busy"
+    printf '  %d declared unavailable: %d by decision, %d missing on this machine.\n' \
+        "$n_gone" "$n_dec" "$((n_gone - n_dec))"
+    return 0
 }
 
 # moodle matrix <run|status|cells|devices>
@@ -4235,6 +4951,22 @@ capability_tunnel() {
 # Builds the environment a cell runs with: the cell identity for the suite, the
 # CLI payload that defines the Behat profile, and the two official
 # moodle-plugin-ci variables in their own format.
+# A *refusal*: the runner stops a cell before the suite starts. That is not a
+# failure of the suite, and it must not be reported as one. The marker line goes
+# on stderr, which the job runner keeps in the job log, so 'matrix status' reads
+# the reason back and reports the cell as skipped with it. The exit status is
+# distinct from die's 1 on purpose: 3 means "this cell never ran".
+CELL_REFUSE_EXIT=3
+cell_refuse() {
+    local reason="$1" extra
+    shift
+    echo "moodle: cell refused: $reason" >&2
+    for extra in "$@"; do
+        echo "$extra" >&2
+    done
+    exit "$CELL_REFUSE_EXIT"
+}
+
 capability_build_env() {
     local browser php
     browser="$(capability_browser)"
@@ -4253,8 +4985,10 @@ capability_build_env() {
     # the cause, so refuse the run here with the real reason instead.
     case "${CAP_DEVICETYPE:-}" in
     android*)
-        capability_tunnel ||
-            die "Cell '${CAP_CELL:-cell}': cannot forward the loopback of device '${CAP_DEVICENAME:-?}' to this machine (adb reverse tcp:<port>). Check that the device is in the pool with a serial= field and that adb is reachable (MOODLE_ADB). Without the forward the browser on the device cannot see instance '$CFG_NAME'."
+        capability_tunnel || cell_refuse \
+            "cell '${CAP_CELL:-cell}': cannot forward the loopback of device '${CAP_DEVICENAME:-?}' to this machine (adb reverse tcp:<port>)" \
+            "Check that the device is in the pool with a serial= field and that adb is reachable (MOODLE_ADB)." \
+            "Without the forward the browser on the device cannot see instance '$CFG_NAME'."
         ;;
     esac
     if [ "$browser" = "chrome" ]; then
@@ -4278,10 +5012,9 @@ capability_check_endpoint() {
         php -r 'echo (string)@file_get_contents(getenv("MOODLE_CLI_CHECK_URL"));' 2>/dev/null)"
 
     if [ -z "$body" ]; then
-        die "Cell '${CAP_CELL:-cell}': no WebDriver endpoint answered at $status.
-It is reached from inside instance '$CFG_NAME', not from this machine, so the
-browser node has to be running and on the instance's docker network. Check it,
-or give the cell another device in the cells file."
+        cell_refuse "cell '${CAP_CELL:-cell}': no WebDriver endpoint answered at $status" \
+            "The endpoint is reached from inside instance '$CFG_NAME', not from this machine, so the browser node has to be running and on the instance's docker network." \
+            "Check it, or give the cell another device in the cells file."
     fi
 
     # Selenium lists the browsers it can start; a bare chromedriver answers with
@@ -4294,7 +5027,7 @@ or give the cell another device in the cells file."
         case "$body" in
         *ChromeDriver*)
             [ "$(capability_browser)" = chrome ] && return 0
-            die "Cell '${CAP_CELL:-cell}': $status is a ChromeDriver and cannot run $(capability_browser)."
+            cell_refuse "cell '${CAP_CELL:-cell}': $status is a ChromeDriver and cannot run $(capability_browser)"
             ;;
         esac
         # Not a shape we know: say so out loud rather than pretend we checked.
@@ -4305,9 +5038,314 @@ or give the cell another device in the cells file."
     case " $browsers " in
     *" $(capability_browser) "*) return 0 ;;
     esac
-    die "Cell '${CAP_CELL:-cell}' asks for $(capability_browser), but $status offers only: $browsers.
-Serve that browser on that endpoint, or change the cell in the cells file (a
-cell with no device uses the instance's own selenium)."
+    cell_refuse "cell '${CAP_CELL:-cell}' asks for $(capability_browser), but $status offers only: ${browsers% }" \
+        "Serve that browser on that endpoint, or change the cell in the cells file (a cell with no device uses the instance's own selenium)."
+}
+
+# --- WebDriver session hygiene: a killed run must not poison the next one -----
+#
+# An endpoint holds ONE session at a time (learnflow-1's own node answers
+# maxSessions=1; a ChromeDriver takes one session per device). A run that ends
+# badly - the operator aborts the job, the machine reboots, the ssh session dies
+# - never closes its session, and that session stays in the slot. The next run on
+# the same endpoint then does not start: its new-session request waits in the
+# grid's queue and the cell dies on a timeout that says nothing about the cause.
+# With cells following one another on the same instance that is the normal state
+# of the farm, not an accident.
+#
+# So, before a cell runs its suite, its endpoint is asked what it is holding and
+# every session still open there is closed. Each one is named in the log:
+# closing a session in silence would be worse than the failure it prevents.
+#
+# What an endpoint can be asked differs between drivers, so the two shapes that
+# exist are both used:
+#   * GET <base>/sessions - the JSON-wire listing. ChromeDriver answers with the
+#     sessions it has open ({"value":[{"id":..,"capabilities":{..}}]}); a
+#     Selenium 4 Grid answers 404, because the W3C protocol has no such command
+#     (verified against selenium/standalone-firefox:4, 4.49.0);
+#   * GET <base>/status  - a Grid reports its slots, and an occupied slot
+#     carries the session's id, its capabilities and the time it started. That
+#     is what the farm's own selenium nodes answer with.
+# The command is tried on the endpoint as the cell uses it and on the same
+# endpoint with the '/wd/hub' prefix added or removed, since both spellings are
+# in use (devices.conf has endpoints with and without it).
+#
+# When neither shape yields a readable list, the run goes on and says so: no
+# cell is stopped because hygiene could not be done, and 'could not ask' is a
+# different thing from 'there was nothing to close'.
+#
+# A session belongs to somebody else in exactly one case this CLI can know
+# about: another capability run of this same CLI is holding that endpoint right
+# now. Such a run leaves a marker (its pid and job id) next to the locks, and
+# its session is left alone - said out loud. Every other session found open when
+# a cell starts is a leftover: a cell closes its session when it ends, so a
+# session that outlived a run is a session whose run did not end normally. The
+# matrix serialises the cells of an instance, so it can never overlap two of its
+# own runs on one endpoint.
+#
+# MOODLE_WD_KEEP_SESSIONS=1 turns the whole step off, for the operator who wants
+# to look at a session left open on purpose (VNC, a manual driver). It is off
+# for 'moodle test' and 'moodle ci' runs without a capability: those are not
+# cells, and their behaviour is unchanged.
+
+# Directory of the per-endpoint 'in use' markers, beside the locks: both belong
+# to the machine, not to the repo (see matrix_home).
+wd_markers_dir() {
+    echo "$(matrix_home)/wd"
+}
+
+# Marker of one endpoint. Named like a lock, so an endpoint with odd characters
+# still gives a file name this machine can create.
+wd_marker_path() {
+    printf '%s/%s.inuse' "$(wd_markers_dir)" "$(printf '%s' "$1" | sed 's/[^A-Za-z0-9_.-]/-/g')"
+}
+
+# Prints the pid of the live run holding the marker in $1 and returns 0, or
+# returns 1 when the marker is absent or its pid is gone. A killed run leaves a
+# marker behind, so a marker without a live pid means nothing: that is exactly
+# the case the next cell has to clean up after.
+wd_marker_live() {
+    local file="$1" pid
+    [ -f "$file" ] || return 1
+    pid="$(sed -n 's/^pid=//p' "$file" | head -1)"
+    case "$pid" in
+    '' | *[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    printf '%s' "$pid"
+    return 0
+}
+
+# The probe, as PHP: it runs *inside* the instance, because the endpoint is
+# reached from there (same reason capability_check_endpoint probes from there).
+# Prints one line per fact, '<word> [<field>|<field>...]', which the caller turns
+# into sentences. No <?php tag: this is the body of 'php -r'.
+capability_wd_script() {
+    cat <<'PHP'
+$given = rtrim((string) getenv('MOODLE_CLI_WD_BASE'), '/');
+$timeout = (int) (getenv('MOODLE_CLI_WD_TIMEOUT') ?: 15);
+if ($given === '') {
+    echo "unsupported\n";
+    exit(0);
+}
+$roots = array();
+if (substr($given, -7) === '/wd/hub') {
+    $roots[] = $given;
+    $roots[] = substr($given, 0, -7);
+} else {
+    $roots[] = $given;
+    $roots[] = $given . '/wd/hub';
+}
+
+function wd_call($url, $method, $timeout) {
+    // $http_response_header is filled by the wrapper in this scope; empty it
+    // first, so a call that never gets an answer cannot read the last one's.
+    $http_response_header = array();
+    $ctx = stream_context_create(array('http' => array(
+        'method' => $method,
+        'ignore_errors' => true,
+        'timeout' => $timeout,
+        'header' => "Content-Length: 0\r\n",
+    )));
+    $body = @file_get_contents($url, false, $ctx);
+    $code = 0;
+    foreach ((array) $http_response_header as $h) {
+        if (preg_match('#^HTTP/\S+\s+(\d+)#', $h, $m)) {
+            $code = (int) $m[1];
+        }
+    }
+    return array($code, $body === false ? '' : $body);
+}
+
+function wd_decoded($body) {
+    $j = json_decode($body, true);
+    return is_array($j) ? $j : null;
+}
+
+function wd_browser($s) {
+    if (isset($s['capabilities']['browserName'])) {
+        return (string) $s['capabilities']['browserName'];
+    }
+    if (isset($s['browserName'])) {
+        return (string) $s['browserName'];
+    }
+    return '?';
+}
+
+function wd_start($s) {
+    foreach (array('start', 'startTime', 'lastStarted') as $k) {
+        if (isset($s[$k]) && is_string($s[$k]) && $s[$k] !== '') {
+            return $s[$k];
+        }
+    }
+    return '';
+}
+
+$root = '';
+$open = array();
+$listed = false;
+
+// 1. The JSON-wire listing.
+foreach ($roots as $r) {
+    list($code, $body) = wd_call($r . '/sessions', 'GET', $timeout);
+    if ($code !== 200) {
+        continue;
+    }
+    $j = wd_decoded($body);
+    if ($j === null) {
+        continue;
+    }
+    $v = isset($j['value']) ? $j['value'] : $j;
+    if (!is_array($v)) {
+        continue;
+    }
+    $root = $r;
+    $listed = true;
+    foreach ($v as $s) {
+        if (!is_array($s)) {
+            continue;
+        }
+        $id = isset($s['sessionId']) ? $s['sessionId'] : (isset($s['id']) ? $s['id'] : '');
+        if (!is_string($id) || $id === '') {
+            continue;
+        }
+        $open[$id] = array(wd_browser($s), wd_start($s));
+    }
+    break;
+}
+
+// 2. A Selenium 4 Grid: the occupied slots of /status name their session.
+if (!$listed) {
+    foreach ($roots as $r) {
+        list($code, $body) = wd_call($r . '/status', 'GET', $timeout);
+        if ($code !== 200) {
+            continue;
+        }
+        $j = wd_decoded($body);
+        if ($j === null) {
+            continue;
+        }
+        $v = isset($j['value']) ? $j['value'] : $j;
+        if (!isset($v['nodes']) || !is_array($v['nodes'])) {
+            continue;
+        }
+        $root = $r;
+        $listed = true;
+        foreach ($v['nodes'] as $node) {
+            if (empty($node['slots']) || !is_array($node['slots'])) {
+                continue;
+            }
+            foreach ($node['slots'] as $slot) {
+                if (empty($slot['session']) || !is_array($slot['session'])) {
+                    continue;
+                }
+                $s = $slot['session'];
+                $id = isset($s['sessionId']) ? $s['sessionId'] : (isset($s['id']) ? $s['id'] : '');
+                if (!is_string($id) || $id === '') {
+                    continue;
+                }
+                // A slot the grid has taken but not filled yet reads 'reserved'
+                // (seen on the farm while a cell was creating its session): a
+                // session is being made at this very moment, there is nothing
+                // to close, and asking for it would only disturb that run.
+                if ($id === 'reserved') {
+                    echo "creating\n";
+                    continue;
+                }
+                $open[$id] = array(wd_browser($s), wd_start($s));
+            }
+        }
+        break;
+    }
+}
+
+if (!$listed || $root === '') {
+    echo "unsupported\n";
+    exit(0);
+}
+if (!$open) {
+    echo "none\n";
+    exit(0);
+}
+foreach ($open as $id => $info) {
+    list($code, $body) = wd_call($root . '/session/' . rawurlencode($id), 'DELETE', $timeout);
+    // 404 means the session was already gone, which is the result we wanted.
+    $word = ($code === 200 || $code === 404) ? 'closed' : 'failed';
+    echo $word . ' ' . $id . '|' . $info[0] . '|' . $info[1] . '|HTTP ' . $code . "\n";
+}
+PHP
+}
+
+# Closes the sessions the cell's endpoint is still holding, then marks the
+# endpoint as in use by this run. Called from the capability path only, before
+# the suite starts.
+capability_reap_sessions() {
+    local url marker out line kind rest id browser start status holder
+    url="$(capability_wd_host)"
+    marker="$(wd_marker_path "$url")"
+
+    if [ "${MOODLE_WD_KEEP_SESSIONS:-}" = "1" ]; then
+        echo "WebDriver hygiene at $url is off (MOODLE_WD_KEEP_SESSIONS=1): a session left there is not closed." >&2
+    elif holder="$(wd_marker_live "$marker")"; then
+        echo "WebDriver hygiene at $url: a moodle run is using this endpoint right now (pid $holder, job $(sed -n 's/^job=//p' "$marker" | head -1)); its session is left alone." >&2
+    else
+        # A marker whose pid is gone is the fingerprint of an interrupted run:
+        # worth saying, because it is why the cell is about to clean up.
+        if [ -f "$marker" ]; then
+            echo "WebDriver hygiene at $url: a marker of an interrupted run was left behind (pid $(sed -n 's/^pid=//p' "$marker" | head -1), job $(sed -n 's/^job=//p' "$marker" | head -1)); it is no longer running, so its session, if any, is closed."
+            rm -f "$marker" 2>/dev/null || true
+        fi
+        if ! out="$(compose_testing exec -T -u www-data \
+            -e "MOODLE_CLI_WD_BASE=$url" -e "MOODLE_CLI_WD_TIMEOUT=15" \
+            webserver php -r "$(capability_wd_script)" 2>&1)"; then
+            out="unsupported"
+            echo "Warning: WebDriver hygiene at $url: the probe could not be run inside instance '$CFG_NAME' ('compose exec php' failed, see the lines above)." >&2
+        fi
+        # The probe always prints one word at least: a silence here means it did
+        # not run, and that must not read as 'nothing to close'.
+        [ -n "$out" ] || out="unsupported"
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            kind="${line%% *}"
+            rest="${line#* }"
+            case "$kind" in
+            none)
+                # The normal case: nothing was there to close, nothing to say.
+                ;;
+            unsupported)
+                echo "Warning: WebDriver hygiene at $url: could not read which sessions it holds (no GET /sessions and no slot list in /status), so nothing was closed. The run goes on." >&2
+                ;;
+            creating)
+                echo "Warning: WebDriver hygiene at $url: a session is being created at this very moment (the slot is reserved), so nothing was closed. The run goes on." >&2
+                ;;
+            closed | failed)
+                IFS='|' read -r id browser start status <<<"$rest"
+                if [ "$kind" = closed ]; then
+                    echo "WebDriver hygiene at $url: closed session $id, left behind by a run that did not end ($browser${start:+, started $start}, $status)."
+                else
+                    echo "Warning: WebDriver hygiene at $url: session $id could not be closed ($status); the run goes on." >&2
+                fi
+                ;;
+            *)
+                echo "Warning: WebDriver hygiene at $url: unreadable answer [$line]; nothing was closed because of it." >&2
+                ;;
+            esac
+        done <<<"$out"
+    fi
+
+    # This run now holds the endpoint, so a run starting while this one is alive
+    # leaves its session alone. The marker is removed when this process ends;
+    # when it is killed instead, the marker stays with a dead pid and the next
+    # run reads it as what it is.
+    mkdir -p "$(wd_markers_dir)" 2>/dev/null || true
+    {
+        printf 'pid=%s\n' "$$"
+        printf 'job=%s\n' "${JOB_ID:-}"
+        printf 'endpoint=%s\n' "$url"
+    } >"$marker" 2>/dev/null ||
+        echo "Warning: cannot write the endpoint marker $marker: a run starting now would close this run's session." >&2
+    trap 'rm -f "$MARKER_TO_CLEAR" 2>/dev/null || true' EXIT
+    MARKER_TO_CLEAR="$marker"
 }
 
 # Host path of the directory that holds the instance's config.php (its Moodle
@@ -4477,11 +5515,13 @@ _cell_behat_profile() {
 }
 
 # Everything a capability run needs, in order: the endpoint must be able to
-# serve the browser, then the profile must exist, then Behat must see it.
+# serve the browser, then the session hygiene, then the profile must exist, then
+# Behat must see it.
 _cell_prepare() {
     capability_preset
     capability_build_env
     capability_check_endpoint
+    capability_reap_sessions
     _cell_behat_profile
 }
 
@@ -4601,40 +5641,359 @@ Check the SSH key, the target's authorized_keys and the IP address; test it with
 On that machine: git clone <this repo> && cd Moodle_versions && ./run init"
     fi
 
-    # Non-blocking: the remote machine executes its own copy of this script.
-    local_hash="$(file_sha256 "$ROOT/run")"
-    remote_hash="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" \
-        "if command -v sha256sum >/dev/null 2>&1; then sha256sum $(ctx_shell_quote "$root/run") | cut -d' ' -f1; else shasum -a 256 $(ctx_shell_quote "$root/run") | cut -d' ' -f1; fi" \
-        2>/dev/null | tr -d '\r')"
-    if [ -n "$local_hash" ] && [ -n "$remote_hash" ] && [ "$local_hash" != "$remote_hash" ]; then
-        # This machine is the source of truth: deploy its copy onto the target
-        # atomically (see ctx_sync_run). If that fails, keep today's warning
-        # and carry on rather than guessing.
-        if ctx_sync_run "$target" "$root"; then
-            echo "Deployed this run script to $target:$root/run (was $remote_hash, now $local_hash)." >&2
-        else
-            echo "Warning: the run script differs between this machine ($local_hash) and $target ($remote_hash)." >&2
-            echo "         Could not copy it over; update it there by hand (git pull, or ./run selfupdate)." >&2
-        fi
-    fi
+    # Non-blocking: the remote machine executes its own copy of this CLI, so the
+    # code that runs a delegated command is the code over there. This machine is
+    # the source of truth for that code: whatever drifted is deployed onto the
+    # target, atomically, before the command leaves (see ctx_sync_code). A
+    # failure here warns and carries on, as before: the command still runs, it
+    # is just flagged as possibly stale. Ask 'moodle selfcheck' for the answer
+    # without changing anything.
+    ctx_sync_code "$target" "$root" || true
 
     echo "[context: $MOODLE_CONTEXT -> $target:$root]" >&2
 }
 
-# Copies this machine's run script onto a remote docker context, atomically:
-# the whole file is written to a temporary name next to the target and only
-# then renamed over it, so a job that is executing the old copy keeps reading
-# a complete file. Overwriting 'run' in place while a job runs it corrupts the
-# job (a half-written script fails with "line NNNN: <token>: command not
-# found"). Returns non-zero, without touching the target, when any step fails.
-ctx_sync_run() {
-    local target="$1" root="$2" tmp="$root/run.tmp.$$"
-    if ! ssh -o BatchMode=yes "$target" \
-        "cat > $(ctx_shell_quote "$tmp") && chmod 755 $(ctx_shell_quote "$tmp") && mv -f $(ctx_shell_quote "$tmp") $(ctx_shell_quote "$root/run")" \
-        <"$ROOT/run"; then
-        ssh -o BatchMode=yes "$target" "rm -f $(ctx_shell_quote "$tmp")" 2>/dev/null
+# --- The CLI's own code tree, kept in step with the machine that owns a context ---
+#
+# A remote context executes its own copy of this CLI, so the code that runs a
+# delegated command is the code on *that* machine. The code tree is:
+#
+#   run        the CLI itself (one self-contained script)
+#   scripts/** its helper scripts (scripts/provision-remote-host.sh)
+#
+# and nothing else: the reference documents are data ('moodle ref' reads them),
+# and the per-machine configuration - contexts.conf, cells.conf, devices.conf -
+# is deliberately *out* of the tree. Each machine keeps its own (the '*' line of
+# contexts.conf is the one that differs between clones), so copying it over
+# would point a machine at the other machine's contexts, cells and devices.
+
+# Relative paths of the CLI's code files, one per line, sorted. Editor and OS
+# droppings are skipped: they are not code and would only make every machine
+# look misaligned.
+ctx_code_files() {
+    printf '%s\n' run
+    if [ -d "$ROOT/scripts" ]; then
+        (
+            cd "$ROOT" || exit 1
+            find scripts -type f \
+                ! -name '.DS_Store' ! -name '*~' ! -name '*.swp' ! -name '*.swo' \
+                ! -name '*.pyc' -print | LC_ALL=C sort
+        )
+    fi
+}
+
+# Files that belong to one machine only: never part of the code tree, never
+# compared, and refused by ctx_deploy_code_file even if something asks.
+ctx_is_machine_file() {
+    case "${1##*/}" in
+    contexts.conf | cells.conf | devices.conf) return 0 ;;
+    esac
+    return 1
+}
+
+# Permission bits of a local file as octal ('755'), with whichever stat is
+# available (GNU -c, BSD -f), falling back to 755 - what the code files of this
+# CLI use. The deployed copy must stay executable: a helper script without +x
+# fails on the target with a message that says nothing about permissions.
+file_mode() {
+    local mode
+    mode="$(stat -c '%a' "$1" 2>/dev/null)"
+    [ -n "$mode" ] || mode="$(stat -f '%Lp' "$1" 2>/dev/null)"
+    [ -n "$mode" ] || mode=755
+    echo "$mode"
+}
+
+# '<rel> <sha256>' per code file of *this* machine.
+ctx_code_local_hashes() {
+    local rel
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf '%s %s\n' "$rel" "$(file_sha256 "$ROOT/$rel")"
+    done <<EOF
+$(ctx_code_files)
+EOF
+}
+
+# '<rel> <sha256>' per code file on the machine that owns the context, or
+# '<rel> MISSING' when the file is not there at all (which is how a code file
+# added here and never deployed shows up). One ssh round trip for the whole
+# tree; errors are *not* silenced, because a quiet failure here means shipping
+# stale code without knowing it.
+ctx_code_remote_hashes() {
+    local target="$1" root="$2" rel quoted=""
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        quoted="$quoted $(ctx_shell_quote "$rel")"
+    done <<EOF
+$(ctx_code_files)
+EOF
+    ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" "
+        cd $(ctx_shell_quote "$root") || exit 3
+        for f in$quoted; do
+            if [ -f \"\$f\" ]; then
+                if command -v sha256sum >/dev/null 2>&1; then h=\$(sha256sum \"\$f\" | cut -d' ' -f1)
+                elif command -v shasum >/dev/null 2>&1; then h=\$(shasum -a 256 \"\$f\" | cut -d' ' -f1)
+                elif command -v openssl >/dev/null 2>&1; then h=\$(openssl dgst -sha256 \"\$f\" | awk '{print \$NF}')
+                else h=none; fi
+                printf '%s %s\n' \"\$f\" \"\$h\"
+            else
+                printf '%s MISSING\n' \"\$f\"
+            fi
+        done"
+}
+
+# Compares the code tree here with the copy on the target. Prints one line per
+# file, '<status> <rel> <hash-here> <hash-there>', with status:
+#   OK       the two copies are identical
+#   DIFFERS  both exist, the contents differ
+#   MISSING  the file is here but not there (never deployed, or deleted there)
+# A file that is there and not here is not in the list: it is not part of the
+# code tree, so it cannot make the versions differ (see ctx_code_extra_remote).
+# Returns 0 when the comparison was possible; non-zero when the target could not
+# be asked. Whether anything differs is for the caller to read off the lines:
+# the caller decides what to do about it, which is the whole point of having
+# both a silent sync (ctx_sync_code) and a loud answer (moodle selfcheck).
+ctx_code_drift() {
+    local target="$1" root="$2" rel lh rh remote_hashes local_hashes
+    local_hashes="$(ctx_code_local_hashes)"
+    remote_hashes="$(ctx_code_remote_hashes "$target" "$root")" || return 1
+    [ -n "$remote_hashes" ] || return 1
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        lh="$(printf '%s\n' "$local_hashes" | awk -v f="$rel" '$1 == f { print $2; exit }')"
+        rh="$(printf '%s\n' "$remote_hashes" | awk -v f="$rel" '$1 == f { print $2; exit }')"
+        if [ -z "$rh" ] || [ "$rh" = "MISSING" ]; then
+            printf 'MISSING %s %s -\n' "$rel" "$lh"
+        elif [ "$lh" = "$rh" ]; then
+            printf 'OK %s %s %s\n' "$rel" "$lh" "$rh"
+        else
+            printf 'DIFFERS %s %s %s\n' "$rel" "$lh" "$rh"
+        fi
+    done <<EOF
+$(ctx_code_files)
+EOF
+}
+
+# Code files that exist on the target but not here, one per line. Reported by
+# 'moodle selfcheck', never deployed over and never deleted: this tool only
+# writes the files it owns.
+ctx_code_extra_remote() {
+    local target="$1" root="$2" rel remote
+    remote="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" "
+        cd $(ctx_shell_quote "$root") || exit 3
+        test -d scripts || exit 0
+        find scripts -type f ! -name '.DS_Store' ! -name '*~' ! -name '*.swp'")" || return 0
+    [ -n "$remote" ] || return 0
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if [ ! -f "$ROOT/$rel" ] && ! ctx_is_machine_file "$rel"; then
+            echo "$rel"
+        fi
+    done <<EOF
+$remote
+EOF
+}
+
+# Copies one file of the code tree onto a remote docker context, atomically: the
+# whole file is written to a temporary name next to the target and only then
+# renamed over it, so a job that is executing the old copy keeps reading a
+# complete file. Overwriting a code file in place while a job runs it corrupts
+# the job (a half-written script fails with "line NNNN: <token>: command not
+# found"). Creates the parent directory (scripts/) when the target has none.
+# Refuses the per-machine files outright, whatever the caller asks for.
+# Returns non-zero, without touching the target, when any step fails.
+ctx_deploy_code_file() {
+    local target="$1" root="$2" rel="$3" remote tmp parent mode
+    if ctx_is_machine_file "$rel"; then
+        echo "Error: refusing to deploy $rel: it is a per-machine configuration file, not CLI code." >&2
         return 1
     fi
+    remote="$root/$rel"
+    tmp="$remote.tmp.$$"
+    parent="$(dirname "$remote")"
+    mode="$(file_mode "$ROOT/$rel")"
+    if ! ssh -o BatchMode=yes "$target" \
+        "mkdir -p $(ctx_shell_quote "$parent") && cat > $(ctx_shell_quote "$tmp") && chmod $(ctx_shell_quote "$mode") $(ctx_shell_quote "$tmp") && mv -f $(ctx_shell_quote "$tmp") $(ctx_shell_quote "$remote")" \
+        <"$ROOT/$rel"; then
+        ssh -o BatchMode=yes "$target" "rm -f $(ctx_shell_quote "$tmp")"
+        return 1
+    fi
+    return 0
+}
+
+# Keeps the code tree on the target identical to this machine's, before a
+# command is delegated: prints one line per file deployed, and stays silent when
+# there is nothing to do (the common case - a normal run must not chatter).
+# Returns non-zero when something differs and could not be copied, so the caller
+# can warn instead of guessing.
+ctx_sync_code() {
+    local target="$1" root="$2" drift status rel lh rh failed=0
+    if ! drift="$(ctx_code_drift "$target" "$root")"; then
+        echo "Warning: could not read this CLI's code on $target:$root, so it is not known whether the code running there is this one." >&2
+        echo "         Ask directly with: moodle --docker-context $MOODLE_CONTEXT selfcheck" >&2
+        return 1
+    fi
+    while read -r status rel lh rh; do
+        [ -n "$status" ] || continue
+        [ "$status" = "OK" ] && continue
+        if ctx_deploy_code_file "$target" "$root" "$rel"; then
+            echo "Deployed $rel to $target:$root/$rel (was ${rh:--}, now $lh)." >&2
+        else
+            echo "Warning: $rel differs between this machine ($lh) and $target (${rh:--})." >&2
+            echo "         Could not copy it over; update it there by hand (git pull, or ./run selfupdate)." >&2
+            failed=1
+        fi
+    done <<EOF
+$drift
+EOF
+    return "$failed"
+}
+
+usage_selfcheck() {
+    cat <<'EOF'
+Usage: moodle selfcheck [--sync]
+
+Answer one question: is the CLI code on the machine that owns the context the
+same code as on this machine? A delegated command runs *its* copy of this CLI,
+so a stale copy there means the command you typed is not the command that runs.
+
+The code tree compared is:
+  run                    the CLI itself
+  scripts/**             its helper scripts
+
+The per-machine configuration (contexts.conf, cells.conf, devices.conf) is not
+part of it: it is never compared and never copied. Each machine keeps its own.
+
+Without --sync nothing is written anywhere: the command only reports, one line
+per file, then a verdict.
+
+Exit status: 0 aligned, 1 misaligned, 2 the target could not be asked.
+
+Options:
+      --sync         deploy this machine's code onto the target, atomically and
+                     one file at a time, then report the result
+  -h, --help         Show this help
+
+Global options:
+      --docker-context <name>    Which context to ask (see contexts.conf)
+
+Examples:
+  moodle --docker-context z420 selfcheck
+  moodle --docker-context z420 selfcheck --sync
+EOF
+}
+
+cmd_selfcheck() {
+    local do_sync=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --sync) do_sync=1 ;;
+        -h | --help)
+            usage_selfcheck
+            return 0
+            ;;
+        *) die "Unknown argument: $1 (see: moodle selfcheck -h)" ;;
+        esac
+        shift
+    done
+
+    # Only the context name is validated here: this command asks *about* the
+    # target, and must be able to answer "misaligned" or "unknown" instead of
+    # dying with the same message the rest of the CLI uses when it cannot
+    # deploy. It is not delegated either (context_exec would run it over there,
+    # where the question makes no sense).
+    ctx_validate name-only
+
+    if ! ctx_is_remote "$MOODLE_CONTEXT"; then
+        echo "moodle selfcheck: context '$MOODLE_CONTEXT' is local - this machine is the machine that runs the code."
+        echo "CODE: ALIGNED (local context, nothing to compare)"
+        return 0
+    fi
+
+    local target root
+    target="$(ctx_field "$MOODLE_CONTEXT" ssh-target)"
+    root="$(ctx_root "$MOODLE_CONTEXT")"
+    [ -n "$target" ] || die "Docker context '$MOODLE_CONTEXT' has no ssh target in $CONTEXTS_FILE."
+    [ -n "$root" ] || die "Docker context '$MOODLE_CONTEXT' has no remote-root in $CONTEXTS_FILE, so there is no copy of this CLI to compare with."
+
+    echo "moodle selfcheck: the CLI code of this machine against docker context '$MOODLE_CONTEXT'"
+    echo "  target: $target:$root"
+    echo "  code tree: $(ctx_code_files | tr '\n' ' ')"
+
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" true; then
+        echo "CODE: UNKNOWN - cannot reach $target over ssh"
+        return 2
+    fi
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" "test -d $(ctx_shell_quote "$root")"; then
+        echo "CODE: UNKNOWN - there is no $root on $target"
+        return 2
+    fi
+
+    local drift status rel lh rh total=0 differs=0 extra="" failed=0
+    if ! drift="$(ctx_code_drift "$target" "$root")"; then
+        echo "CODE: UNKNOWN - could not read the code tree on $target:$root"
+        return 2
+    fi
+
+    echo "  files:"
+    while read -r status rel lh rh; do
+        [ -n "$status" ] || continue
+        total=$((total + 1))
+        case "$status" in
+        OK)
+            printf '    %-42s %-8s %s\n' "$rel" "ok" "${lh:0:12}"
+            ;;
+        DIFFERS | MISSING)
+            printf '    %-42s %-8s local=%s target=%s\n' "$rel" "$status" "${lh:0:12}" "${rh:0:12}"
+            differs=$((differs + 1))
+            ;;
+        esac
+    done <<EOF
+$drift
+EOF
+
+    # Files that are on the target and not here: named, so nothing is hidden,
+    # but not counted as drift, because they are not part of this code tree.
+    extra="$(ctx_code_extra_remote "$target" "$root")"
+    if [ -n "$extra" ]; then
+        while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            printf '    %-42s %-8s %s\n' "$rel" "extra" "only on the target, left alone"
+        done <<EOF
+$extra
+EOF
+    fi
+
+    if [ "$do_sync" = 1 ] && [ "$differs" -gt 0 ]; then
+        local deployed=0
+        echo "  deploying this machine's code to $target:$root"
+        while read -r status rel lh rh; do
+            [ -n "$status" ] || continue
+            [ "$status" = "OK" ] && continue
+            if ctx_deploy_code_file "$target" "$root" "$rel"; then
+                echo "    deployed $rel (was ${rh:--}, now $lh)"
+                deployed=$((deployed + 1))
+            else
+                echo "Error: could not deploy $rel to $target:$root/$rel" >&2
+                failed=$((failed + 1))
+            fi
+        done <<EOF
+$drift
+EOF
+        if [ "$failed" -eq 0 ]; then
+            echo "CODE: ALIGNED - $deployed file(s) deployed, $total code file(s) now match $target:$root"
+            return 0
+        fi
+        echo "CODE: MISALIGNED - $failed file(s) could not be deployed; see the errors above"
+        return 1
+    fi
+
+    if [ "$differs" -gt 0 ]; then
+        echo "CODE: MISALIGNED - $differs of $total code file(s) differ from this machine"
+        echo "  Fix it with: moodle --docker-context $MOODLE_CONTEXT selfcheck --sync"
+        return 1
+    fi
+    echo "CODE: ALIGNED - $total code file(s) match $target:$root"
     return 0
 }
 
@@ -4978,6 +6337,15 @@ main() {
     if [ "$COMMAND" = "_ctxenv" ]; then
         ctx_validate name-only
         cmd__ctxenv "$@"
+        return $?
+    fi
+
+    # selfcheck asks about the code on the target and must be able to answer
+    # "misaligned" *without* fixing anything, so it neither goes through the
+    # deploy in ctx_validate nor through context_exec (which would run it over
+    # there, where the question makes no sense).
+    if [ "$COMMAND" = "selfcheck" ]; then
+        cmd_selfcheck "$@"
         return $?
     fi
 
