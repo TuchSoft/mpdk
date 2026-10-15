@@ -594,7 +594,7 @@ fi
 # suite: nothing missing, nothing twice.
 
 log "coverage check: reading what each part would run (dry run, no browser)"
-FC_PIDS=(); FC_NAME=()
+FC_PIDS=(); FC_NAME=(); FC_STATUS=()
 for idx in $(seq 0 $((N_INSTANCES - 1))); do
     name="${INSTANCES[$idx]}"
     from=$((idx * SLOTS_PER + 1)); to=$((from + SLOTS_PER - 1))
@@ -606,7 +606,9 @@ for idx in $(seq 0 $((N_INSTANCES - 1))); do
 done
 idx=0
 while [ "$idx" -lt "${#FC_PIDS[@]}" ]; do
+    FC_STATUS[$idx]=0
     if wait "${FC_PIDS[$idx]}"; then :; else
+        FC_STATUS[$idx]=1
         warn "the forecast on '${FC_NAME[$idx]}' exited non-zero (tail below)"
         tail -5 "$WORKDIR/forecast-${FC_NAME[$idx]}.log" >&2
     fi
@@ -615,12 +617,28 @@ done
 
 : > "$WORKDIR/parts.raw"
 missing_parts=""
+instance_index() {  # <name> -> index in INSTANCES
+    local k=0 n
+    for n in "${INSTANCES[@]}"; do
+        [ "$n" = "$1" ] && { printf '%s\n' "$k"; return 0; }
+        k=$((k + 1))
+    done
+    return 1
+}
 for i in $(seq 1 "$POSTS"); do
     name="${PART_INSTANCE[$((i - 1))]}"
     c=$(container_of "$name")
-    if ! dx "$c" sh -c "test -s $ART/forecast-run$i.list"; then
-        missing_parts="$missing_parts $i"
-        note "part $i on $name (run $i): NO scenario list"
+    if ! dx "$c" sh -c "test -f $ART/forecast-run$i.list"; then
+        # No file has two very different meanings, and Behat does not tell them
+        # apart by itself: a part whose filter matches nothing writes no file and
+        # exits 0 (measured 15/10/2026), while a part that could not read its run
+        # map exits non-zero. Only the second one is a broken division.
+        if [ "${FC_STATUS[$(instance_index "$name")]}" = 0 ]; then
+            note "part $i on $name (run $i): no scenario matches the filter - the part has nothing to run"
+        else
+            missing_parts="$missing_parts $i"
+            note "part $i on $name (run $i): NO scenario list, and the forecast failed"
+        fi
         continue
     fi
     dx "$c" cat "$ART/forecast-run$i.list" >> "$WORKDIR/parts.raw"
@@ -765,13 +783,21 @@ if [ "$exec_missing_count" != 0 ]; then
 fi
 
 if [ -n "$COLLECT" ]; then
+    # Counted on both sides: a copy that quietly brings one file out of seven is
+    # worse than no copy, because it looks like a result.
     mkdir -p "$COLLECT" || refuse "cannot create $COLLECT"
     for name in "${INSTANCES[@]}"; do
         c=$(container_of "$name")
-        if "$DOCKER" cp "$c:$ART/." "$COLLECT/$name/" >/dev/null 2>&1; then
-            note "collected $name -> $COLLECT/$name/"
-        else
+        want=$(dx "$c" sh -c "find $ART -type f | wc -l" | tr -d ' ')
+        if ! "$DOCKER" cp "$c:$ART/." "$COLLECT/$name/" >/dev/null 2>&1; then
             warn "could not collect the artifacts of '$name'"
+            continue
+        fi
+        got=$(find "$COLLECT/$name" -type f 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$got" = "$want" ]; then
+            note "collected $name -> $COLLECT/$name/ ($got file(s))"
+        else
+            warn "collected $got of $want file(s) from '$name' - look at $COLLECT/$name/"
         fi
     done
 fi
