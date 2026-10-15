@@ -206,13 +206,14 @@ i due numeri che l'albero di §5 usa.
 | 1 | **Le regole nel repo**: questo documento, R1-R12 | **chiusa** |
 | 2 | **Il livello di esecuzione**: il Mac orchestra, un payload sul nodo | **in corso** |
 | 2.1 | *Il payload sul nodo*: `moodle node prepare` / `node status` (432 KB, tar sopra ssh, impronta sul contenuto) | **fatta e collaudata** |
-| 2.2 | *L'esecuzione*: i comandi di compose girano sul nodo, con i percorsi del nodo | da fare |
+| 2.2 | *L'esecuzione*: i comandi di compose girano sul nodo, con i percorsi del nodo | **fatta e collaudata** (`c0c848a`: con `run` spostato da parte sul nodo, `ls`/`inspect`/`fleet`/`exec` funzionano ancora dal Mac, e un marcatore scritto in un container attraverso di loro si rilegge sul nodo) |
+| 2.2b | *Il modello a volumi*: albero, data root e siti di prova su volumi nominati; `versions/` resta solo per costruire | **fatta** (`d921907`), collaudata che le sei istanze della farm non cambiano; manca la prova del ciclo crea/ricrea/distruggi |
 | 2.3 | *La copia dei plugin*: `sync` come copia vera da qui a lì, permessi applicati da remoto | da fare |
 | 2.4 | *La verifica*: `selfcheck` controlla anche payload e percorsi | da fare |
 | 3 | **Banco di prova del CLI** (R8) **sulla z420**, con dentro l'esperimento delle forme | da fare |
 | 4 | **Misura della macchina + pool caldo** (§5, §6) | da fare |
-| 5 | **Divisione unica + copertura** (§7) | da fare |
-| 6 | **Report unico** (§8) e risultato strutturato per job (R12) | da fare |
+| 5 | **Divisione unica + copertura** (§7) | **fatta e collaudata** (`c30a762`, `ea8ab31`, `79eb192`: 525 = 265+260, niente mancante né doppio; una divergenza vera → uscita 5 con 65 scenari nominati e niente lanciato; un filtro che non matcha **niente** rifiuta, così zero scenari non passa mai per un successo) |
+| 6 | **Report unico** (§8) e risultato strutturato per job (R12) | **lo script è fatto e collaudato** (`7fe6d1c`): una riga per istanza, totali che combaciano col conteggio indipendente dei JUnit, e l'istanza senza artefatti **nominata come tale**. Manca la porta `moodle suite report` |
 | 7 | **Pulizia**: foglietti via, istanze ridotte al pool | da fare |
 
 Misurato il 15/10: il payload è **432 KB in 76 file** (`moodle-docker/`, `phpmoodle/`, `scripts/`,
