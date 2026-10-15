@@ -797,8 +797,8 @@ resolve_test_plugin() {
 # --- Instance state persistence (instances/<name>/config.env) ---
 
 write_config() {
-    local name="$1" version="$2" mode="$3" port="$4" db="$5" browser="$6" with="$7" bind="$8"
-    shift 8
+    local name="$1" version="$2" mode="$3" port="$4" db="$5" browser="$6" with="$7" bind="$8" storage="$9"
+    shift 9
     local plugins=("$@")
     local dir
     dir="$(state_dir "$name")"
@@ -815,6 +815,19 @@ write_config() {
         fi
     fi
 
+    # The memory model is *given*, never derived from the other fields: it is
+    # decided when the instance is born and never again, so that a rewrite
+    # (moodle up, moodle sync on an existing instance - and both of those call
+    # this function) cannot move an instance from one model to the other. The
+    # callers pass the value the instance already declared, or the model it is
+    # born with (see cmd_up). Nothing here guesses: an instance whose file
+    # predates this field is a bind instance, because that is the model it was
+    # born with (see instance_storage).
+    if [ -z "$storage" ]; then
+        storage=$(awk -F= '/^CFG_STORAGE=/ {print $2}' "$dir/config.env" 2>/dev/null)
+        [ -n "$storage" ] || storage="bind"
+    fi
+
     {
         printf 'CFG_NAME=%q\n' "$name"
         printf 'CFG_VERSION=%q\n' "$version"
@@ -824,6 +837,7 @@ write_config() {
         printf 'CFG_BROWSER=%q\n' "$browser"
         printf 'CFG_WITH=%q\n' "$with"
         printf 'CFG_BIND=%q\n' "$bind"
+        printf 'CFG_STORAGE=%q\n' "$storage"
         printf 'CFG_CREATED_AT=%q\n' "$created_at"
         printf 'CFG_PLUGINS=('
         local p
@@ -872,6 +886,121 @@ read_config() {
     source "$dir/config.env"
 }
 
+
+# --- The memory model of an instance -----------------------------------------
+#
+# Where an instance keeps its state is a property of the instance, decided when
+# it is born and written in its config.env, so that every later command reads it
+# instead of guessing (see write_config). Two models:
+#
+#   * volume - a testing instance of today. Its tree (/var/www/html), its data
+#     root (/var/www/moodledata) and the Behat test sites (/var/www/behatdata)
+#     are named volumes. The tree is the one the *image* carries: docker fills an
+#     empty named volume with what the image has at that path, ownership
+#     included, so nothing is copied from versions/ and no permission recipe is
+#     needed. A recreated container finds all three again - which is the whole
+#     reason the model exists (measured 15/10: with the volumes everything
+#     survives a recreate, without them everything is lost).
+#   * bind - a testing instance born before the volume model, which keeps a copy
+#     of versions/<version> in instances/<name>/www, or one created with --bind,
+#     which uses the shared versions/<version> tree directly. Both keep working
+#     exactly as they did.
+#
+# Dev instances are a third case and stay as they are: there the tree *is* the
+# code being written, and a bind mount of the live checkout is the point.
+
+# The storage an instance declared when it was born: 'volume' or 'bind'. Nothing
+# else is possible, and an instance that declares nothing predates the model.
+instance_storage() {
+    case "${CFG_STORAGE:-}" in
+    volume | bind) printf '%s\n' "$CFG_STORAGE" ;;
+    *) printf 'bind\n' ;;
+    esac
+}
+
+instance_storage_is_volume() {
+    [ "$(instance_storage)" = "volume" ]
+}
+
+# Path of the compose file that describes the volumes of an instance of the
+# volume model.
+volumes_file() {
+    echo "$(state_dir "$1")/volumes.yml"
+}
+
+# The named volumes of an instance of the volume model. Compose names a declared
+# volume <project>_<key>, and an instance's project is moodle-<name> (see
+# COMPOSE_PROJECT_NAME), so the instance's own name is the whole naming rule -
+# which is what lets destroy find the volumes without asking compose.
+instance_volume_names() {
+    local name="$1" key
+    for key in html data behatdata; do
+        echo "moodle-${name}_${key}"
+    done
+}
+
+# Writes instances/<name>/volumes.yml: the instance's three volumes, and the
+# mounts that put them where Moodle looks for them.
+#
+# It is handed to the vendored wrapper the way publish.yml is - as the first
+# argument *of the wrapper*, which ends up last in the file list the wrapper
+# builds. Last is the point: compose merges the volume lists of two files by
+# container path and the later file wins, so this is the position from which the
+# three mounts take /var/www/html away from the bind base.yml declares for
+# MOODLE_DOCKER_WWWROOT. Measured on the node with the real fragments (see the
+# 2.2b report): with this file last, the webserver's /var/www/html is the volume;
+# with it first, base.yml wins and the bind is back.
+#
+# Idempotent: rewritten only when its content changes, like publish.yml.
+write_volumes_file() {
+    local name="$1" file tmp
+    file="$(volumes_file "$name")"
+    mkdir -p "$(state_dir "$name")"
+    tmp="$file.tmp.$$"
+    {
+        echo "# Auto-generated by 'moodle up $name' - do not edit by hand."
+        echo "# The three volumes this instance keeps its state in (CFG_STORAGE=volume in"
+        echo "# its config.env). Removing this file while the instance exists would give"
+        echo "# the webserver back the bind mount base.yml declares, so remove the"
+        echo "# instance instead: 'moodle destroy $name' takes these volumes with it."
+        echo "volumes:"
+        echo "  html: {}"
+        echo "  data: {}"
+        echo "  behatdata: {}"
+        echo "services:"
+        echo "  webserver:"
+        echo "    volumes:"
+        echo "      - html:/var/www/html"
+        echo "      - data:/var/www/moodledata"
+        echo "      - behatdata:/var/www/behatdata"
+        # The browser container has always had the tree mounted read-only
+        # (base.yml); it keeps seeing the same tree, in the same way.
+        echo "  selenium:"
+        echo "    volumes:"
+        echo "      - html:/var/www/html:ro"
+    } >"$tmp"
+    if [ -f "$file" ] && cmp -s "$tmp" "$file"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    mv "$tmp" "$file"
+}
+
+# Removes the three volumes of an instance. Best effort, like the rest of
+# destroy, but it says what it could not do: a volume left behind is the one
+# thing that accumulates for ever. Runs where the daemon is, because a volume is
+# the daemon's.
+remove_instance_volumes() {
+    local name="$1" vol
+    for vol in $(instance_volume_names "$name"); do
+        if daemon_docker volume rm "$vol" >/dev/null 2>&1; then
+            echo "Removed volume $vol"
+        elif daemon_docker volume inspect "$vol" >/dev/null 2>&1; then
+            echo "Warning: could not remove volume $vol; remove it by hand." >&2
+        fi
+    done
+    return 0
+}
 
 # --- Compose helpers ---
 
@@ -1003,6 +1132,18 @@ testing_compose_env() {
     # node_path hands it straight back (see the node section).
     if [ "${CFG_BIND:-0}" = "1" ]; then
         export MOODLE_DOCKER_WWWROOT="$(node_path "$VERSIONS_DIR/$CFG_VERSION")"
+    elif instance_storage_is_volume; then
+        # The tree is a named volume this instance declares (volumes.yml, written
+        # by 'moodle up'), and that mount takes /var/www/html away from the bind
+        # base.yml would make of this value (see write_volumes_file). So the value
+        # here is only ever read by one thing, and it has to satisfy it: the
+        # wrapper, which refuses to run unless MOODLE_DOCKER_WWWROOT is an
+        # existing directory. The instance's own state
+        # directory is always there and is never mounted: if the volume file went
+        # missing, /var/www/html would be that directory - a Moodle that cannot
+        # start at all, which is loud, rather than a tree that is silently the
+        # wrong one.
+        export MOODLE_DOCKER_WWWROOT="$(node_path "$(state_dir "$CFG_NAME")")"
     else
         export MOODLE_DOCKER_WWWROOT="$(node_path "$(state_dir "$CFG_NAME")/www")"
     fi
@@ -1060,7 +1201,19 @@ compose_testing() {
     local candidate
     candidate="$(publish_file "$CFG_NAME")"
     node_path_test -f "$candidate" && pubfile=(-f "$(node_path "$candidate")")
-    ( compose_at_daemon ${pubfile[@]+"${pubfile[@]}"} "$@"; printf '%s' "$?" >"$rcfile" ) |
+
+    # The volumes of an instance of the volume model go in the same position, and
+    # last is what makes them work: compose merges two files' volume lists by
+    # container path and the later file wins, so only here do the three mounts
+    # take /var/www/html away from the bind base.yml declares (see
+    # write_volumes_file). Same reasoning as publish.yml for the other half of the
+    # rule: it has to be either always in or always out, or a command would
+    # recreate the container another one had just started.
+    local volfile=()
+    candidate="$(volumes_file "$CFG_NAME")"
+    node_path_test -f "$candidate" && volfile=(-f "$(node_path "$candidate")")
+
+    ( compose_at_daemon ${pubfile[@]+"${pubfile[@]}"} ${volfile[@]+"${volfile[@]}"} "$@"; printf '%s' "$?" >"$rcfile" ) |
         grep --line-buffered -vE "$COMPOSE_TESTING_NOISE"
     rc="$(cat "$rcfile" 2>/dev/null)"
     rm -f "$rcfile"
@@ -1590,7 +1743,9 @@ Options:
       --db <flavour>             pgsql (default) | mysql | mariadb | mssql | oracle
       --with <x,y,...>           testing only: extras,bbb,matrix,mlbackend,faildump,app:<version>,vnc[:port]
       --browser <b>              testing only: firefox (default) | chrome
-      --bind                     testing only: bind versions/<v> directly instead of copy-seeding
+      --bind                     testing only: use the shared versions/<v> tree directly
+                                 (a testing instance is otherwise born on named volumes:
+                                 tree, data root and Behat test sites)
   -h, --help                     Show this help
 
 Global options:
@@ -1618,7 +1773,9 @@ usage_destroy() {
 Usage: moodle destroy <name>
 
 Stop and remove the instance's containers and volumes, and delete its state
-(instances/<name>/, including any testing copy-seed tree).
+(instances/<name>/, including any testing copy-seed tree). For a testing instance
+of the volume model the volumes are its whole state - tree, data root and Behat
+test sites - so destroying it takes everything with it.
 EOF
 }
 
@@ -2146,14 +2303,36 @@ cmd_up() {
         die "Port $PORT is already in use."
     fi
 
+    # Which memory model this instance has: for one that already existed, the one
+    # it was born with - a fresh start recreates the instance, it does not move it
+    # to another model (and an instance whose config.env predates the field is a
+    # bind instance, see instance_storage). For a new one: a testing instance is
+    # born on named volumes (see the memory model section), unless --bind asked for
+    # the shared versions/ tree, and a dev instance is always a bind one, because
+    # there the bind is the point.
+    local STORAGE=""
+    [ "$EXISTING" = 1 ] && STORAGE="$(instance_storage)"
+    if [ -z "$STORAGE" ]; then
+        if [ "$MODE" = "testing" ] && [ "$BIND" != 1 ]; then
+            STORAGE="volume"
+        else
+            STORAGE="bind"
+        fi
+    fi
+
     if [ "$FRESH" = 1 ] && [ "$EXISTING" = 1 ]; then
         echo "Fresh start: removing containers, volumes, and instance state for '$NAME'..."
         compose_instance down -v || true
+        # A fresh start on an instance of the volume model has to take the volumes
+        # with it too, or it would not be fresh at all: the next 'up' would find
+        # the old tree, the old data root and the old test sites exactly where it
+        # left them. Same removal as destroy, and for the same reason.
+        instance_storage_is_volume && remove_instance_volumes "$NAME"
         rm -rf "$(state_dir "$NAME")"
         EXISTING=0
     fi
 
-    write_config "$NAME" "$VERSION" "$MODE" "$PORT" "$DB" "$BROWSER" "$WITH" "$BIND" "${PLUGINS[@]}"
+    write_config "$NAME" "$VERSION" "$MODE" "$PORT" "$DB" "$BROWSER" "$WITH" "$BIND" "$STORAGE" "${PLUGINS[@]}"
     read_config "$NAME"
 
     if [ "$MODE" = "testing" ]; then
@@ -2284,9 +2463,20 @@ up_testing() {
         die "-P is not supported together with --bind (it would write into the shared versions/$CFG_VERSION tree). Drop --bind, or copy plugins in manually."
     fi
 
-    local www
+    # Where the tree of this instance is, and whether there is one here at all.
+    # The three cases are the three the instance's own config.env can declare (see
+    # instance_storage), and only they decide:
+    #   * volume - there is no tree on the host. The image carries the Moodle code
+    #     and docker puts it in the named volume; the file that declares the
+    #     volumes is written here, before any compose call;
+    #   * --bind - the shared versions/<version> tree, deliberately;
+    #   * bind   - a copy of versions/<version> of its own, made once, for an
+    #     instance born before the volume model.
+    local www=""
     if [ "${CFG_BIND:-0}" = "1" ]; then
         www="$VERSIONS_DIR/$CFG_VERSION"
+    elif instance_storage_is_volume; then
+        write_volumes_file "$CFG_NAME"
     else
         www="$dir/www"
         if [ ! -d "$www" ]; then
@@ -2299,9 +2489,37 @@ up_testing() {
 
     if [ "$existing" = 0 ]; then
         echo "Creating new testing instance '$CFG_NAME' (Moodle $CFG_VERSION, port $CFG_PORT)..."
-        echo "This may ask for your password to fix vendor/bin permissions."
-        cp "$MOODLE_DOCKER_DIR/config.docker-template.php" "$www/config.php"
+        # The password prompt this warns about belongs to fix_host_permissions_linux,
+        # which only a tree on the host needs: a volume instance has no host tree
+        # and nothing here asks for sudo.
+        [ -n "$www" ] && echo "This may ask for your password to fix vendor/bin permissions."
+        # config.php exists before the container on a tree that is a directory
+        # here; on a tree that is a volume it can only be put in *after* 'up', and
+        # that order is not cosmetic: docker fills a named volume from the image
+        # only while the volume is still empty, and a volume that already holds a
+        # config.php is not empty. Written first, the instance would come up with
+        # a /var/www/html holding one file and no Moodle at all.
+        if [ -n "$www" ]; then
+            cp "$MOODLE_DOCKER_DIR/config.docker-template.php" "$www/config.php"
+        fi
         compose_testing up -d --build
+        if [ -z "$www" ]; then
+            # The running webserver's /var/www/html *is* the volume, so the file
+            # goes in through the container. NB: at this point that mount exists,
+            # and this must not be moved before the 'up' above.
+            local cid
+            cid="$(instance_webserver_container)" || exit 1
+            daemon_docker cp "$(node_path "$MOODLE_DOCKER_DIR/config.docker-template.php")" \
+                "$cid:/var/www/html/config.php" ||
+                die "Cannot put config.php into the tree of '$CFG_NAME' (container $cid)."
+            # docker cp writes the file with the uid that has it here, and the
+            # tree of the image is www-data's: the one file of the tree that would
+            # belong to somebody else is put right, so the instance is not left
+            # with a config.php www-data cannot write (the bind model gives it the
+            # group www-data for the same reason).
+            compose_testing exec -T -u root webserver chown www-data:www-data /var/www/html/config.php ||
+                die "Cannot give config.php to www-data on '$CFG_NAME'."
+        fi
         compose_testing exec -T -u www-data webserver composer -d /var/www/html install --no-interaction
         if [ ${#plugins[@]} -gt 0 ]; then
             local p resolved
@@ -2343,6 +2561,17 @@ cmd_destroy() {
     local NAME="$1"
     read_config "$NAME"
     compose_instance down -v || true
+
+    # The volumes of an instance of the volume model *are* the instance: its tree,
+    # its data root and its test sites. 'down -v' removes the volumes the compose
+    # project declares; this makes sure they are really gone even if it did not,
+    # and never in silence - a volume left behind is the one thing that accumulates
+    # for ever. They are named after the instance (see instance_volume_names), so
+    # they are findable without asking compose, and they are only looked for on an
+    # instance that declared the model.
+    if instance_storage_is_volume; then
+        remove_instance_volumes "$NAME"
+    fi
 
     # The state directory holds files written by the container user
     # (www-data on Linux), so a plain rm can fail there. On Linux, when sudo
@@ -2753,7 +2982,7 @@ cmd_sync() {
         sync_one_plugin "$resolved"
     done
 
-    write_config "$CFG_NAME" "$CFG_VERSION" "$CFG_MODE" "$CFG_PORT" "$CFG_DB" "$CFG_BROWSER" "$CFG_WITH" "$CFG_BIND" "${PLUGINS[@]}"
+    write_config "$CFG_NAME" "$CFG_VERSION" "$CFG_MODE" "$CFG_PORT" "$CFG_DB" "$CFG_BROWSER" "$CFG_WITH" "$CFG_BIND" "$(instance_storage)" "${PLUGINS[@]}"
 }
 
 cmd_xdebug() {
@@ -5791,6 +6020,14 @@ capability_reap_sessions() {
 instance_moodle_root_host() {
     if [ "${CFG_BIND:-0}" = "1" ]; then
         echo "$VERSIONS_DIR/$CFG_VERSION"
+    elif instance_storage_is_volume; then
+        # Say what is true instead of handing back a path that cannot exist: an
+        # instance of the volume model has no tree on the host at all, and the
+        # caller would otherwise report a missing config.php on an instance that
+        # was created exactly as it should have been. NB: die runs inside a command
+        # substitution, so this only ends that subshell - the caller checks the
+        # status (see _cell_ensure_config).
+        die "Instance '$CFG_NAME' keeps its tree in a named volume (CFG_STORAGE=volume): there is no path on the host for it. The per-run Behat cell block in config.php does not work on an instance of the volume model yet."
     else
         echo "$(state_dir "$CFG_NAME")/www"
     fi
@@ -5857,7 +6094,10 @@ PHP
 # read by a running container.
 _cell_ensure_config() {
     local root file tmp blk
-    root="$(instance_moodle_root_host)"
+    # An instance of the volume model has no tree on the host; that function says
+    # so and fails, and because it runs inside a substitution its refusal has to
+    # be propagated here (die inside $( ) only ends that subshell).
+    root="$(instance_moodle_root_host)" || exit 1
     file="$root/config.php"
     [ -f "$file" ] ||
         die "No config.php for instance '$CFG_NAME' ($file): create the instance with 'moodle up' first."
