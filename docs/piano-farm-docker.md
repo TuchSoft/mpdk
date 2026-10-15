@@ -216,6 +216,34 @@ i due numeri che l'albero di §5 usa.
 | 6 | **Report unico** (§8) e risultato strutturato per job (R12) | **lo script è fatto e collaudato** (`7fe6d1c`): una riga per istanza, totali che combaciano col conteggio indipendente dei JUnit, e l'istanza senza artefatti **nominata come tale**. Manca la porta `moodle suite report` |
 | 7 | **Pulizia**: foglietti via, istanze ridotte al pool | da fare |
 
+### I comandi, per chi usa la farm
+
+Il ciclo è tre comandi, tutti dalla porta unica (R1). Nel contesto remoto il Mac
+orchestra e i comandi girano sul nodo.
+
+```
+moodle --docker-context z420 node prepare          # il nodo riceve il suo payload
+moodle --docker-context z420 node status           # e dice se è allineato (impronta)
+moodle --docker-context z420 sync <istanza> -P <percorso locale>:<target>
+moodle --docker-context z420 suite check  --suite learnflow --tags '<tag>' --instances <a,b> --slots 1
+moodle --docker-context z420 suite run    --suite learnflow --tags '<tag>' --instances <a,b> --slots 1
+moodle --docker-context z420 suite report --instances <a,b>
+```
+
+Cosa **rifiuta** ciascuno, che è la parte che conta:
+
+- `suite check` e `suite run` rifiutano quando le parti non coprono esattamente la
+  suite (uscita 5, coi nomi dei buchi) e quando il filtro non matcha **niente**
+  (zero scenari non è un successo, R9). Con `--check` non si apre nessun browser.
+- `suite report` nomina l'istanza che non ha lasciato artefatti invece di farla
+  sparire: un report che tace si legge come un passaggio.
+- `sync` copia l'albero **di questa macchina** dentro il container sul nodo. Se
+  l'istanza è stata registrata su un'altra macchina, il percorso salvato sta là e
+  il comando rifiuta dicendo la riga esatta da eseguire con `-P`.
+
+La fase 7 (istanze ridotte al pool) **cambia le istanze che si usano**: va fatta
+quando la run che gira sulla farm ha finito, non mentre gira.
+
 Misurato il 15/10: il payload è **432 KB in 76 file** (`moodle-docker/`, `phpmoodle/`, `scripts/`,
 `moodle-cs.xml`, `predefined-moodle-host.hst`), depositato in `<remote-root>/node-payload`.
 L'impronta è lo `sha256` delle righe `<percorso> <sha256>` ordinate: **solo contenuto**, quindi
