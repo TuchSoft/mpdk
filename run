@@ -615,10 +615,13 @@ parse_plugin_spec() {
         echo "Error: invalid plugin spec: $pair (expected localpath:targetpath or git+<url>@<ref>:<targetpath>)" >&2
         return 1
     fi
-    # On a remote context the path is resolved on the machine that runs the
-    # containers, not here: this machine's paths do not exist over there, so a
-    # local check would both reject valid specs and accept broken ones.
-    if ctx_is_remote "$MOODLE_CONTEXT"; then
+    # On a *delegated* command (moodle up on a remote context) the path is
+    # resolved on the machine that runs the containers, not here: this machine's
+    # paths do not exist over there, so a local check would both reject valid
+    # specs and accept broken ones. 'sync' is the exception, and it has to be:
+    # it runs here and copies the tree that is here, so its path is this
+    # machine's and is checked here (PLUGIN_SOURCE_LOCAL, set by cmd_sync).
+    if [ -z "${PLUGIN_SOURCE_LOCAL:-}" ] && ctx_is_remote "$MOODLE_CONTEXT"; then
         if ! ctx_path_exists "$local_path"; then
             echo "Error: local plugin path does not exist on docker context '$MOODLE_CONTEXT': $local_path" >&2
             return 1
@@ -629,6 +632,16 @@ parse_plugin_spec() {
     local abs_path
     abs_path=$(readlink -f "$local_path")
     if [ -z "$abs_path" ] || [ ! -d "$abs_path" ]; then
+        # 'sync' copies the tree that is *here*, and the path of a plugin is read
+        # here (PLUGIN_SOURCE_LOCAL). The way to get here is an instance
+        # registered on the *other* machine - a delegate of this command, before
+        # it ran where the operator is - whose file holds a path of that
+        # machine's mirror of this tree. R1: refuse, and hand over the line to
+        # run (plugin_source_here_or_else).
+        if [ -n "${PLUGIN_SOURCE_LOCAL:-}" ] && ctx_is_remote "$MOODLE_CONTEXT"; then
+            plugin_source_here_or_else "$local_path" "$target_path"
+            return 1
+        fi
         echo "Error: local plugin path does not exist: $local_path" >&2
         return 1
     fi
@@ -802,17 +815,25 @@ write_config() {
     local plugins=("$@")
     local dir
     dir="$(state_dir "$name")"
-    mkdir -p "$dir"
+
+    # Everything a rewrite must *preserve* rather than guess - the creation
+    # timestamp and the declared memory model - is read where the file is: this
+    # machine, or the machine that owns the context (see read_config).
+    local kept created_at declared_storage
+    kept="$(config_env_kept_fields "$dir/config.env")"
+    created_at="${kept%% *}"
+    declared_storage="${kept##* }"
 
     # Preserve original creation timestamp on rewrites (e.g. moodle up).
-    local created_at
-    created_at=$(awk -F= '/^CFG_CREATED_AT=/ {print $2}' "$dir/config.env" 2>/dev/null)
     if [ -z "$created_at" ]; then
-        if command_exists date; then
+        if node_remote; then
+            created_at="$(node_run 'date +%s 2>/dev/null || echo 0')"
+        elif command_exists date; then
             created_at=$(date +%s 2>/dev/null || echo "0")
         else
             created_at=$(instance_mtime "$dir")
         fi
+        [ -n "$created_at" ] || created_at="0"
     fi
 
     # The memory model is *given*, never derived from the other fields: it is
@@ -824,26 +845,79 @@ write_config() {
     # predates this field is a bind instance, because that is the model it was
     # born with (see instance_storage).
     if [ -z "$storage" ]; then
-        storage=$(awk -F= '/^CFG_STORAGE=/ {print $2}' "$dir/config.env" 2>/dev/null)
+        storage="$declared_storage"
         [ -n "$storage" ] || storage="bind"
     fi
 
-    {
-        printf 'CFG_NAME=%q\n' "$name"
-        printf 'CFG_VERSION=%q\n' "$version"
-        printf 'CFG_MODE=%q\n' "$mode"
-        printf 'CFG_PORT=%q\n' "$port"
-        printf 'CFG_DB=%q\n' "$db"
-        printf 'CFG_BROWSER=%q\n' "$browser"
-        printf 'CFG_WITH=%q\n' "$with"
-        printf 'CFG_BIND=%q\n' "$bind"
-        printf 'CFG_STORAGE=%q\n' "$storage"
-        printf 'CFG_CREATED_AT=%q\n' "$created_at"
-        printf 'CFG_PLUGINS=('
-        local p
-        for p in "${plugins[@]}"; do printf '%q ' "$p"; done
-        printf ')\n'
-    } >"$dir/config.env"
+    # The file is state of the machine that owns the instance (see read_config):
+    # for a remote context it is written *there*, in one round trip. Writing it
+    # here would invent an instance this machine does not have - a phantom row in
+    # the local 'moodle ls', pointing at paths that only exist on the node - and
+    # the node would keep the old plugin list, so the next run would measure
+    # something other than what was just copied into the container. Both branches
+    # write the same bytes (config_env_body), so they cannot drift apart.
+    if node_remote; then
+        local body
+        body="$(mktemp "${TMPDIR:-/tmp}/moodle-config.XXXXXX")" ||
+            die "Cannot create a temporary file to write $dir/config.env."
+        config_env_body "$name" "$version" "$mode" "$port" "$db" "$browser" "$with" "$bind" \
+            "$storage" "$created_at" "${plugins[@]}" >"$body"
+        if ! node_run "mkdir -p $(ctx_shell_quote "$(node_path "$dir")")" ||
+            ! node_run_stream "cat > $(ctx_shell_quote "$(node_path "$dir/config.env")")" <"$body"; then
+            rm -f "$body"
+            die "Cannot write $dir/config.env on $NODE_TARGET (docker context '$MOODLE_CONTEXT')."
+        fi
+        rm -f "$body"
+        return 0
+    fi
+
+    mkdir -p "$dir"
+    config_env_body "$name" "$version" "$mode" "$port" "$db" "$browser" "$with" "$bind" \
+        "$storage" "$created_at" "${plugins[@]}" >"$dir/config.env"
+}
+
+# The two fields of an instance's config.env that a rewrite preserves rather than
+# guesses, as '<created_at> <storage>' on one line (either may be empty). Read
+# where the file is, in one round trip, so the caller does not have to know which
+# machine that is.
+config_env_kept_fields() {
+    local file="$1"
+    if node_remote; then
+        node_run "f=$(ctx_shell_quote "$(node_path "$file")")
+[ -f \"\$f\" ] || exit 0
+awk -F= '
+  /^CFG_CREATED_AT=/ { c = \$2 }
+  /^CFG_STORAGE=/    { s = \$2 }
+  END { printf \"%s %s\n\", c, s }' \"\$f\" 2>/dev/null"
+        return 0
+    fi
+    [ -f "$file" ] || return 0
+    awk -F= '
+      /^CFG_CREATED_AT=/ { c = $2 }
+      /^CFG_STORAGE=/    { s = $2 }
+      END { printf "%s %s\n", c, s }' "$file" 2>/dev/null
+}
+
+# The content of an instance's config.env, on stdout. One writer only, so the
+# file this machine writes and the file a node writes are the same bytes.
+config_env_body() {
+    local name="$1" version="$2" mode="$3" port="$4" db="$5" browser="$6" with="$7" bind="$8"
+    local storage="$9" created_at="${10}"
+    shift 10
+    local plugins=("$@") p
+    printf 'CFG_NAME=%q\n' "$name"
+    printf 'CFG_VERSION=%q\n' "$version"
+    printf 'CFG_MODE=%q\n' "$mode"
+    printf 'CFG_PORT=%q\n' "$port"
+    printf 'CFG_DB=%q\n' "$db"
+    printf 'CFG_BROWSER=%q\n' "$browser"
+    printf 'CFG_WITH=%q\n' "$with"
+    printf 'CFG_BIND=%q\n' "$bind"
+    printf 'CFG_STORAGE=%q\n' "$storage"
+    printf 'CFG_CREATED_AT=%q\n' "$created_at"
+    printf 'CFG_PLUGINS=('
+    for p in "${plugins[@]}"; do printf '%q ' "$p"; done
+    printf ')\n'
 }
 
 # Sources instances/<name>/config.env into CFG_* globals. Dies with a clear,
@@ -1602,6 +1676,33 @@ generate_dev_override() {
     } >"$dir/override.yml"
 }
 
+# The refusal R1 asks for, for the two places where a 'sync' finds out that the
+# tree it was told to copy is not here: the '-P' spec, read by parse_plugin_spec,
+# and the specs an instance *remembers*, which only sync_one_plugin looks at.
+#
+# The source of a 'sync' is the live working tree of the machine the operator is
+# on, so the answer is never "take the copy on the other machine": that copy is
+# old by construction and every run after it would measure code that is not the
+# code being written. It says why, and hands over the line to run - with the
+# folder here and the target the spec already carried. A path under the other
+# machine's mirror of this tree is the usual way in (an instance registered there
+# by the days when this command was delegated), and the mirror maps back onto
+# this tree, so the line can name a folder that is really here.
+plugin_source_here_or_else() {
+    local path="$1" target="$2" here
+    here="$(ctx_mirror_local_path "$path")"
+    echo "Error: the plugin source is not on this machine: $path" >&2
+    if [ -n "$here" ]; then
+        echo "  ${CFG_NAME:-<instance>} was registered on docker context '$MOODLE_CONTEXT': that path names the" >&2
+        echo "  copy it used to be synced from, over there, and 'sync' copies this machine's live tree." >&2
+    else
+        echo "  'sync' copies the live tree of this machine: there is nothing to copy at that path here." >&2
+    fi
+    echo "  Run it with the folder here, target spelled out:" >&2
+    echo "    moodle --docker-context $MOODLE_CONTEXT sync ${CFG_NAME:-<instance>} -P ${here:-$path}:$target" >&2
+    return 1
+}
+
 # Copies one local:target plugin spec into a running testing container.
 sync_one_plugin() {
     local spec="$1"
@@ -1614,35 +1715,85 @@ sync_one_plugin() {
     cid="$(instance_webserver_container)" || exit 1
     echo "Syncing $lp -> $container_path"
 
-    [ -d "$lp" ] || die "Plugin source directory not found: $lp"
+    [ -d "$lp" ] || {
+        # A spec typed with -P was already checked by parse_plugin_spec; the ones
+        # an instance remembers are checked here, and this is where 'sync' with
+        # no -P finds out about a source that is not on this machine.
+        if [ -n "${PLUGIN_SOURCE_LOCAL:-}" ] && ctx_is_remote "$MOODLE_CONTEXT"; then
+            plugin_source_here_or_else "$lp" "$tp"
+            exit 1
+        fi
+        die "Plugin source directory not found: $lp"
+    }
     command_exists zip || die "'zip' is required to sync plugins but was not found on PATH."
 
     # Build a zip of the plugin tree on the host (excluding VCS metadata and
     # AppleDouble/xattr noise), push the single archive into the container and
     # unzip it there. This avoids docker cp's problems with .git permissions.
-    local tmpzip
-    tmpzip="$(mktemp /tmp/moodle-sync-XXXXXX.zip)"
-    rm -f "$tmpzip"
+    #
+    # The archive is built *under its final name*, inside a private temporary
+    # directory: on a node the file is not copied but streamed as a tar, and a
+    # tar carries the name of the member - a random 'moodle-sync-XXXXXX.zip'
+    # would land in the container under that name, and the unzip below, which
+    # reads /tmp/moodle-sync-plugin.zip like it always has, would not find it.
+    local tmpdir tmpzip
+    tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/moodle-sync-XXXXXX")" ||
+        die "Cannot create a temporary directory to build the plugin archive."
+    tmpzip="$tmpdir/moodle-sync-plugin.zip"
     if ! (cd "$lp" && zip -q -r -X "$tmpzip" . -x "*.git*" ".moodle-plugin-ref"); then
-        rm -f "$tmpzip"
+        rm -rf "$tmpdir"
         die "Failed to archive $lp"
     fi
 
     compose_testing exec -T -u www-data webserver rm -rf "$container_path"
     compose_testing exec -T -u www-data webserver mkdir -p "$container_path"
-    if ! docker cp "$tmpzip" "$cid:/tmp/moodle-sync-plugin.zip"; then
-        rm -f "$tmpzip"
+    # The archive has to reach a container that may live on another machine: the
+    # daemon that has the container is the node's, and so is any path it can
+    # read. 'docker cp <file>' run here would hand that daemon a path of *this*
+    # machine, which it cannot see - the old broken step. So on a node the file
+    # travels instead: a tar stream over the same ssh the rest of the work uses,
+    # and 'docker cp -' unpacks it on the far side, where the daemon and the
+    # container are.
+    #
+    # One round trip and no staging file: the stream goes straight into the
+    # container's /tmp, so an interrupted transfer leaves nothing behind on the
+    # node - there is nothing there to clean up. The tar names its member, so
+    # what lands is /tmp/moodle-sync-plugin.zip whatever the temporary name here
+    # was, and the steps below read the same path they always have. The status of
+    # the pipeline is ssh's, that is the remote docker cp's: a transfer that did
+    # not arrive comes back non-zero and is reported as a failure below, never as
+    # a successful sync.
+    if node_remote; then
+        # COPYFILE_DISABLE and --no-xattrs are the same flags node_payload_push
+        # uses, and for the same reason: macOS hangs extended attributes
+        # (com.apple.provenance, com.apple.quarantine) and AppleDouble '._'
+        # entries on files it creates, and docker's untar refuses them -
+        # 'lsetxattr ... operation not supported'. They are metadata of this
+        # machine and mean nothing inside the container, so they do not travel.
+        if ! COPYFILE_DISABLE=1 tar -c --no-xattrs -C "$(dirname "$tmpzip")" -f - "$(basename "$tmpzip")" |
+            node_run_stream "docker cp - $(ctx_shell_quote "$cid"):/tmp/"; then
+            # A copy that dies half way can leave the archive - or the piece of it
+            # that arrived - in the container's /tmp. Remove it: a failure leaves
+            # no trace, and the next sync starts from a state it knows. -rf, not
+            # -f: the only thing that can be at that path is the archive, and
+            # whatever the failed write left there may not be a plain file.
+            compose_testing exec -T -u root webserver rm -rf /tmp/moodle-sync-plugin.zip >/dev/null 2>&1
+            rm -rf "$tmpdir"
+            die "Failed to copy the plugin archive into container $cid on $NODE_TARGET (docker context '$MOODLE_CONTEXT')."
+        fi
+    elif ! docker cp "$tmpzip" "$cid:/tmp/moodle-sync-plugin.zip"; then
+        rm -rf "$tmpdir"
         die "Failed to copy the plugin archive into container $cid."
     fi
     if ! compose_testing exec -T -u root webserver unzip -q -o /tmp/moodle-sync-plugin.zip -d "$container_path"; then
         compose_testing exec -T -u root webserver rm -f /tmp/moodle-sync-plugin.zip
-        rm -f "$tmpzip"
+        rm -rf "$tmpdir"
         die "Failed to unpack the plugin archive into $container_path."
     fi
     compose_testing exec -T -u root webserver rm -f /tmp/moodle-sync-plugin.zip
     compose_testing exec -T -u root webserver chown -R www-data:www-data "$container_path"
 
-    rm -f "$tmpzip"
+    rm -rf "$tmpdir"
 
     # Never leave an empty plugin directory behind: an empty target used to be
     # reported as a successful sync.
@@ -3047,6 +3198,12 @@ cmd_sync() {
     read_config "$NAME"
     require_testing_instance
     [ "${CFG_BIND:-0}" = "1" ] && die "'sync' is unavailable with --bind (it would write into the shared versions/$CFG_VERSION tree)."
+
+    # The plugin tree this command copies is a tree of *this* machine - the live
+    # working tree, which is the whole point of 'sync' - so its path is validated
+    # here and not on the node (see parse_plugin_spec), and on a remote context
+    # the tree travels to the node as data (see sync_one_plugin).
+    PLUGIN_SOURCE_LOCAL=1
 
     local PLUGINS=()
     while [ $# -gt 0 ]; do
@@ -7314,9 +7471,16 @@ node_remote() {
 # Commands the CLI orchestrates here and executes on the node one operation at a
 # time, through the functions below. Every other command still goes through
 # context_exec - the whole command handed over over ssh - which needs this script
-# on the other machine; these four are the ones that no longer do.
+# on the other machine; these are the ones that no longer do.
+#
+# 'sync' is here for one reason: the plugin tree it copies is the *live* working
+# tree of the machine the operator sits at, so it has to be read here and travel
+# to the node as data (see sync_one_plugin). Delegating it would send the node
+# looking for this machine's paths in a mirror of them, one rsync behind by
+# construction - the copy would be of something that only resembles the code
+# being tested.
 node_commands() {
-    printf '%s\n' ls inspect fleet exec suite
+    printf '%s\n' ls inspect fleet exec suite sync
 }
 
 # The path of something that lives in this tree, on the machine that owns the
@@ -7663,6 +7827,24 @@ ctx_mirror_path() {
         ;;
     esac
     return 1
+}
+
+# Prints the path a folder of the remote mirror has *on this machine*, or nothing
+# when <path> is not under that mirror. The exact inverse of ctx_mirror_path, and
+# it exists for one use: naming the folder here that stands for a path an
+# instance recorded on the other machine (see parse_plugin_spec), so the line a
+# refusal hands over is a line the operator can run as it is.
+ctx_mirror_local_path() {
+    local path="$1" local_root remote_root
+    local_root="$(ctx_mirror_local_root)"
+    remote_root="$(ctx_mirror_remote_root)"
+    [ -n "$remote_root" ] || return 0
+    local_root="${local_root%/}"
+    remote_root="${remote_root%/}"
+    case "$path" in
+    "$remote_root"/*) printf '%s\n' "$local_root/${path#"$remote_root"/}" ;;
+    esac
+    return 0
 }
 
 # Copies one local folder into the remote mirror, creating the parent
