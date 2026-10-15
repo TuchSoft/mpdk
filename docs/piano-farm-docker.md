@@ -204,11 +204,26 @@ i due numeri che l'albero di §5 usa.
 |---|---|---|
 | 0 | **Interviste ai due agenti**: cosa non ha funzionato dal loro punto di vista | **chiusa** (verbale in `docs/audit-test-cli-2026-10-15.md`) |
 | 1 | **Le regole nel repo**: questo documento, R1-R12 | **chiusa** |
-| 2 | **Banco di prova del CLI** (R8) **sulla z420**, con dentro l'esperimento delle forme | da fare |
-| 3 | **Misura della macchina + pool caldo** (§5, §6) | da fare |
-| 4 | **Divisione unica + copertura** (§7) | da fare |
-| 5 | **Report unico** (§8) e risultato strutturato per job (R12) | da fare |
-| 6 | **Pulizia**: foglietti via, istanze ridotte al pool | da fare |
+| 2 | **Il livello di esecuzione**: il Mac orchestra, un payload sul nodo | **in corso** |
+| 2.1 | *Il payload sul nodo*: `moodle node prepare` / `node status` (432 KB, tar sopra ssh, impronta sul contenuto) | **fatta e collaudata** |
+| 2.2 | *L'esecuzione*: i comandi di compose girano sul nodo, con i percorsi del nodo | da fare |
+| 2.3 | *La copia dei plugin*: `sync` come copia vera da qui a lì, permessi applicati da remoto | da fare |
+| 2.4 | *La verifica*: `selfcheck` controlla anche payload e percorsi | da fare |
+| 3 | **Banco di prova del CLI** (R8) **sulla z420**, con dentro l'esperimento delle forme | da fare |
+| 4 | **Misura della macchina + pool caldo** (§5, §6) | da fare |
+| 5 | **Divisione unica + copertura** (§7) | da fare |
+| 6 | **Report unico** (§8) e risultato strutturato per job (R12) | da fare |
+| 7 | **Pulizia**: foglietti via, istanze ridotte al pool | da fare |
+
+Misurato il 15/10: il payload è **432 KB in 76 file** (`moodle-docker/`, `phpmoodle/`, `scripts/`,
+`moodle-cs.xml`, `predefined-moodle-host.hst`), depositato in `<remote-root>/node-payload`.
+L'impronta è lo `sha256` delle righe `<percorso> <sha256>` ordinate: **solo contenuto**, quindi
+due macchine con gli stessi file danno la stessa impronta. Trasporto con `tar` sopra SSH in una
+cartella temporanea e poi scambio, così un'interruzione non lascia il nodo a metà.
+
+Per il collaudo di 2.1: il caso che **deve** dire no è un file in più nel payload, e risponde
+`DIFFERS` con le due impronte e il file colpevole. Un comando che non può fallire non è un
+collaudo: se avesse detto "allineato" con il payload diverso, il pezzo non era finito.
 
 Il banco sta **sulla farm**, non sul Mac: è la macchina che si misura e il cui contesto remoto
 va esercitato (decisione di Mattia, 15/10).
@@ -219,7 +234,37 @@ miei.
 
 ---
 
-## 12. Aperto
+## 12. Due modelli che convivono (chiarito il 15/10)
+
+Sulla farm **l'immagine per versione** (`tuchsoft/moodle:502-8.4`) esiste e **contiene** il
+codice Moodle, ma per un'istanza di **test** quel codice è **nascosto**: `/var/www/html` è un
+bind mount su `instances/<nome>/www`, cioè su una **copia di `versions/<versione>`**. A girare
+è la copia, non l'immagine. Il codice dell'immagine si vede solo nelle istanze **dev**.
+
+Il motivo è che un'istanza di test deve **modificare** il proprio albero (ci si sincronizzano i
+plugin, `init.php` ci scrive, Behat ci mette i dati) e un'immagine è condivisa e immutabile.
+La copia è voluta, non una svista.
+
+Conseguenze da tenere presenti:
+
+- `zip/` e `versions/` **servono ancora** e sono portanti: sono il modo in cui nasce l'albero di
+  un'istanza di test.
+- L'immagine serve per il **layer PHP/Apache e i tool**, e si **costruisce sul nodo** dal
+  contesto di build (`phpmoodle/`, 88 KB) più il pacchetto Moodle, che il CLI sa già scaricare
+  da sé (`ensure_moodle_zip`). **Nessuna immagine è pubblicata**: verificato il 15/10, né su un
+  registro né su Docker Hub (404), e per la farm non serve.
+- Pubblicare avrebbe senso solo per rendere una macchina nuova operativa **in secondi** invece
+  che dopo una costruzione (base 2,53 GB, immagine di versione 3,64 GB, con la parte OCI8
+  lenta). Con un nodo solo è una comodità, non un obbligo.
+
+**Difetto trovato (minore, in coda).** `instance_runtime_image()` risponde
+`moodlehq/moodle-php-apache:${PHP}` per le istanze di test, ma i contenitori girano
+`tuchsoft/moodle:<versione>-<php>`: le stime di dimensione di un'istanza di test riportano
+l'immagine sbagliata.
+
+---
+
+## 13. Aperto
 
 - **Numero di slot per istanza e numero di istanze**: lo decide l'esperimento (fase 2). La
   forma di partenza proposta è quella di §6.
@@ -229,4 +274,13 @@ miei.
 - **Il codice della CLI vive in due posti** (Mac e farm) e la copia sulla farm è **un clone che
   deriva**, non una consegna: l'ultimo commit lì è del **10/10** mentre il Mac è al **12/10**, e
   l'unico file tenuto allineato è `run`, che la CLI copia da sé (md5 identico). Da progettare: il
-  codice sulla farm diventa una **consegna verificabile**, non un secondo sorgente.
+  codice sulla farm diventa una **consegna verificabile**, non un secondo sorgente. *(Il primo
+  pezzo è fatto: `moodle node prepare/status`, fase 2.1.)*
+- **I volumi delle istanze** (da decidere, 15/10). Oggi sono persistiti **solo il codice**
+  (bind mount su `instances/<nome>/www`) e **il database** (volume nominato). Il **data root** e
+  **i siti di prova di Behat** vivono nello strato del contenitore: verificato, `mount` non li
+  vede e `df` risponde `overlay`. Quando il contenitore viene ricreato **si perdono**, e la run
+  successiva li re-installa in silenzio (`ensure_test_environments`, minuti di lavoro). Il modello
+  coerente è **immagine per versione + un volume nominato per istanza**, che farebbe sparire anche
+  la trappola dei permessi e ridurrebbe `versions/` a "quel che serve per **costruire**". Da
+  decidere **prima di 2.2**, perché cambia cosa il nodo deve portarsi dietro.
