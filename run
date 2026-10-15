@@ -2348,6 +2348,7 @@ usage_suite() {
     cat <<'EOF'
 Usage: moodle suite run [options]
        moodle suite check [options]
+       moodle suite report [options]
 
 Run one Behat suite cut into parts, on several instances at once.
 
@@ -2382,6 +2383,30 @@ Options are the launcher's and are passed through unchanged:
 
   run      freeze, check, launch, and a per-part summary
   check    stop after the coverage check: launch nothing, say what would run
+  report   one report out of the JUnit the parts left behind
+
+'report' is the other end of the same run. Every part writes its own JUnit inside
+its container, so knowing whether instance X came out clean means opening as many
+XML files as there are slots, spread over as many directories as there are
+instances. This does that and writes one report: a row per instance, named after
+the instance, with its failure messages. An instance that left no artifacts is
+named as such in the report instead of being dropped: a report that says nothing
+about a silent instance reads as if that instance had passed.
+It runs *here*, not on the node - it converts with this machine's php, or with a
+container when it has none, and the report is written where the reader is - and it
+reaches the containers itself over the same ssh. Nothing is staged on the node.
+
+Options are the report's own (scripts/suite-report.sh) and pass through:
+  --instances LIST  the instances to report on. Pass them: an instance named here
+                    and silent is reported as having no outcome, which is the one
+                    thing this command exists to prevent.
+  --collect DIR     report on a directory already collected instead of the
+                    containers ('--collect' of 'suite run')
+  --suite NAME      the suite's name, for the report title
+  --to FORMAT       infomd (default), info, infohtml
+  --output FILE     where to write it (default: a name under the working dir)
+  '--node' is filled in from the context: it is not an option to pass.
+  Run 'moodle suite report -h' for the rest.
 
 Examples:
   moodle --docker-context z420 suite check --suite learnflow --instances learnflow-1,learnflow-2
@@ -2390,6 +2415,34 @@ Examples:
 Global options:
       --docker-context <name>    which machine owns the instances (contexts.conf).
 EOF
+}
+
+# moodle suite report [options...]
+#
+# The other end of a suite run: the parts write their JUnit inside their own
+# containers, and this reads them all and writes one report (scripts/suite-report.sh,
+# R12). It is deliberately NOT run on the node and does not go through node_run:
+#
+#   - it converts with php, or with a container when this machine has none, so it
+#     needs the machine the operator is on, not the one that owns the daemon;
+#   - the report has to be written where the reader is, which is here;
+#   - it reaches the artifacts itself, over the same ssh the rest of the work uses,
+#     and pulls them with 'docker cp -' so nothing is staged on the node.
+#
+# The instance list stays the caller's, on purpose: an instance named there and
+# silent has to appear in the report as having no outcome, and only the caller
+# knows which instances were asked for (see the script's own header).
+cmd_suite_report() {
+    local script="$ROOT/scripts/suite-report.sh"
+    [ -f "$script" ] || die "The report script is not there: $script"
+    local argv=()
+    if ctx_is_remote "$MOODLE_CONTEXT"; then
+        # The artifacts live inside the containers, so the script has to know which
+        # machine to ask. It travels as the ssh target of the context, never as
+        # something the operator types.
+        argv+=(--node "$(ctx_field "$MOODLE_CONTEXT" ssh-target)")
+    fi
+    bash "$script" "${argv[@]}" "$@"
 }
 
 # moodle suite run|check [options...]
@@ -2407,6 +2460,11 @@ cmd_suite() {
         ;;
     run | check)
         shift
+        ;;
+    report)
+        shift
+        cmd_suite_report "$@"
+        return $?
         ;;
     *)
         die "Unknown 'suite' subcommand: $sub (see: moodle suite -h)"
