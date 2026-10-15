@@ -2453,13 +2453,23 @@ cmd_suite_report() {
 # payload, which is the same code this tree has.
 cmd_suite() {
     local sub="${1:-}"
+    local extra=()
     case "$sub" in
     "" | -h | --help)
         usage_suite
         return 0
         ;;
-    run | check)
+    run)
         shift
+        ;;
+    check)
+        # '--check' is the launcher's own switch, and it is the whole difference
+        # between this subcommand and 'run': freeze, check the coverage, launch
+        # nothing. It is added here instead of being asked of whoever types the
+        # command, because 'moodle suite check' *is* that request: without it the
+        # two subcommands did the same thing, and 'check' ran the suite.
+        shift
+        extra=(--check)
         ;;
     report)
         shift
@@ -2484,7 +2494,7 @@ cmd_suite() {
 
     # The arguments keep their shape: each one is quoted for the other shell.
     local args="" a
-    for a in "$@"; do
+    for a in "${extra[@]}" "$@"; do
         args="$args $(ctx_shell_quote "$a")"
     done
 
