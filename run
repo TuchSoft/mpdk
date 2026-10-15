@@ -405,10 +405,23 @@ iso_date() {
     echo "$ts"
 }
 
-# Best-effort birth time of a path. Falls back to mtime if birth time is unavailable.
+# Best-effort birth time of a path, on the machine that holds it. Falls back to
+# mtime if birth time is unavailable.
 instance_birth() {
     local path="$1"
-    local birth=""
+    local target birth=""
+    if node_remote; then
+        target="$(node_path "$path")"
+        # Linux first: GNU `stat -f` is not the BSD one, it means --file-system
+        # and happily answers something else entirely, so the GNU form has to be
+        # asked first or the fallback would never be reached.
+        birth="$(node_run "stat -c %W $(ctx_shell_quote "$target") 2>/dev/null || stat -f %B $(ctx_shell_quote "$target") 2>/dev/null")"
+        case "$birth" in
+        "" | 0 | -1 | -) birth="$(instance_mtime "$path")" ;;
+        esac
+        echo "$birth"
+        return 0
+    fi
     if command_exists stat; then
         # BSD / macOS
         birth=$(stat -f '%B' "$path" 2>/dev/null)
@@ -425,7 +438,14 @@ instance_birth() {
 
 instance_mtime() {
     local path="$1"
-    local mtime="0"
+    local target mtime="0"
+    if node_remote; then
+        target="$(node_path "$path")"
+        # Linux first: see instance_birth - GNU `stat -f` means --file-system.
+        mtime="$(node_run "stat -c %Y $(ctx_shell_quote "$target") 2>/dev/null || stat -f %m $(ctx_shell_quote "$target") 2>/dev/null")"
+        echo "${mtime:-0}"
+        return 0
+    fi
     if command_exists stat; then
         mtime=$(stat -f '%m' "$path" 2>/dev/null) || mtime=$(stat -c '%Y' "$path" 2>/dev/null)
     fi
@@ -448,16 +468,27 @@ human_size() {
     printf '%s%s\n' "$((bytes / div))" "$unit"
 }
 
-# Host-side instance directory size, in bytes.
+# Host-side instance directory size, in bytes: it is a directory of the machine
+# that owns the instance, so it is measured there (see the node section).
 instance_dir_size() {
     local name="$1"
-    local dir
+    local dir bytes
     dir="$(state_dir "$name")"
+    if node_remote; then
+        # No existence test first: du says nothing when the directory is not
+        # there, and that is a zero here - one round trip instead of two.
+        bytes="$(node_run "du -sk $(ctx_shell_quote "$(node_path "$dir")") 2>/dev/null | awk '{ print \$1 }'")"
+        if [ -n "$bytes" ] && [ "$bytes" -gt 0 ] 2>/dev/null; then
+            echo "$((bytes * 1024))"
+        else
+            echo "0"
+        fi
+        return 0
+    fi
     if [ ! -d "$dir" ]; then
         echo "0"
         return
     fi
-    local bytes
     bytes=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
     if [ -n "$bytes" ] && [ "$bytes" -gt 0 ]; then
         echo "$((bytes * 1024))"
@@ -503,18 +534,18 @@ instance_image_size() {
     local total=0
     local ids
     # First try images labelled by docker compose for this project.
-    ids=$(docker images -q -f "label=com.docker.compose.project=${project}" 2>/dev/null | sort -u)
+    ids=$(daemon_docker images -q -f "label=com.docker.compose.project=${project}" 2>/dev/null | sort -u)
     # Fallback to the derived runtime image if no labelled images are found.
     if [ -z "$ids" ]; then
         local img
         img=$(instance_runtime_image "$name")
-        ids=$(docker images -q "$img" 2>/dev/null | sort -u)
+        ids=$(daemon_docker images -q "$img" 2>/dev/null | sort -u)
     fi
     [ -z "$ids" ] && { echo "0"; return; }
     local id
     for id in $ids; do
         local sz
-        sz=$(docker inspect --format='{{.Size}}' "$id" 2>/dev/null)
+        sz=$(daemon_docker inspect --format='{{.Size}}' "$id" 2>/dev/null)
         total=$((total + ${sz:-0}))
     done
     echo "$total"
@@ -525,7 +556,7 @@ instance_image_size() {
 instance_volume_sizes() {
     local name="$1"
     local prefix="moodle-${name}_"
-    docker system df -v 2>/dev/null | awk -v prefix="$prefix" '
+    daemon_docker system df -v 2>/dev/null | awk -v prefix="$prefix" '
         /^VOLUME NAME/ { in_volumes=1; next }
         in_volumes && /^[A-Za-z0-9]/ {
             if ($1 ~ "^" prefix) { print $1, $NF }
@@ -803,16 +834,40 @@ write_config() {
 
 # Sources instances/<name>/config.env into CFG_* globals. Dies with a clear,
 # actionable message (listing available instances) if the instance is unknown.
+# The file is *state of the machine that owns the instance*: with a remote
+# context it is read there, over ssh, and there is no copy of it here.
 read_config() {
     local name="$1"
-    local dir
+    local dir tmp
     dir="$(state_dir "$name")"
+    CFG_PLUGINS=()
+    if node_remote; then
+        tmp="$(mktemp "${TMPDIR:-/tmp}/moodle-config.XXXXXX")"
+        # One round trip on the happy path: cat the file and let its status say
+        # whether it was there. The remote cat is silenced, because a missing
+        # file is reported below in this machine's own words - the same words the
+        # local branch uses - and a raw 'No such file or directory' from the
+        # node's cat says less. ssh's own errors are not silenced: they are the
+        # reason the read failed.
+        if ! node_run "cat $(ctx_shell_quote "$(node_path "$dir/config.env")") 2>/dev/null" >"$tmp"; then
+            rm -f "$tmp"
+            local avail
+            if ! node_path_test -f "$dir/config.env"; then
+                avail="$(node_instances | tr '\n' ' ')"
+                die "No such instance: '$name'. Available on $NODE_TARGET: ${avail:-<none>} (see: moodle ls)"
+            fi
+            die "Cannot read $dir/config.env on $NODE_TARGET (docker context '$MOODLE_CONTEXT')."
+        fi
+        # shellcheck source=/dev/null
+        source "$tmp"
+        rm -f "$tmp"
+        return 0
+    fi
     if [ ! -f "$dir/config.env" ]; then
         local avail
         avail=$(ls "$INSTANCES_DIR" 2>/dev/null | tr '\n' ' ')
         die "No such instance: '$name'. Available: ${avail:-<none>} (see: moodle ls)"
     fi
-    CFG_PLUGINS=()
     # shellcheck source=/dev/null
     source "$dir/config.env"
 }
@@ -855,14 +910,7 @@ ensure_compose_fallback() {
     local shim="$TOOLS_DIR/docker-compose"
     if [ ! -x "$shim" ]; then
         mkdir -p "$TOOLS_DIR"
-        cat >"$shim" <<'SHIM'
-#!/bin/sh
-# Generated by the `moodle` CLI. The vendored moodle-docker wrapper falls back
-# to the legacy `docker-compose` executable when it fails to recognise the
-# installed Compose version. Docker Desktop no longer ships that binary, so
-# point it at the Compose CLI plugin instead. Safe to delete; recreated on use.
-exec docker compose "$@"
-SHIM
+        compose_shim_body >"$shim"
         chmod +x "$shim"
     fi
     case ":$PATH:" in
@@ -907,14 +955,18 @@ dev_compose_env() {
 
     local dir
     dir="$(state_dir "$CFG_NAME")"
-    DEV_COMPOSE_ARGS=(-f "$PHPMOODLE_DIR/docker-compose.yml")
-    [ -f "$dir/override.yml" ] && DEV_COMPOSE_ARGS+=(-f "$dir/override.yml")
+    # The files are the ones on the machine that runs the daemon, and the
+    # relative paths inside them are read from the directory they sit in - which
+    # is the same layout on a node (see node_path).
+    DEV_COMPOSE_ARGS=(-f "$(node_path "$PHPMOODLE_DIR/docker-compose.yml")")
+    node_path_test -f "$dir/override.yml" &&
+        DEV_COMPOSE_ARGS+=(-f "$(node_path "$dir/override.yml")")
     DEV_COMPOSE_ARGS+=(-p "$COMPOSE_PROJECT_NAME" --profile "${CFG_DB:-pgsql}")
 }
 
 compose_dev() {
     dev_compose_env
-    docker compose "${DEV_COMPOSE_ARGS[@]}" "$@"
+    daemon_docker compose "${DEV_COMPOSE_ARGS[@]}" "$@"
 
 }
 
@@ -946,10 +998,13 @@ testing_compose_env() {
     export MOODLE_DOCKER_BROWSER="${CFG_BROWSER:-firefox}"
     export MOODLE_DOCKER_WEB_PORT="$CFG_PORT"
 
+    # The docroot is a path *of the machine that runs the daemon*: the container
+    # bind-mounts it, so it has to exist where docker is. With a local context
+    # node_path hands it straight back (see the node section).
     if [ "${CFG_BIND:-0}" = "1" ]; then
-        export MOODLE_DOCKER_WWWROOT="$VERSIONS_DIR/$CFG_VERSION"
+        export MOODLE_DOCKER_WWWROOT="$(node_path "$VERSIONS_DIR/$CFG_VERSION")"
     else
-        export MOODLE_DOCKER_WWWROOT="$(state_dir "$CFG_NAME")/www"
+        export MOODLE_DOCKER_WWWROOT="$(node_path "$(state_dir "$CFG_NAME")/www")"
     fi
 
     unset MOODLE_DOCKER_PHPUNIT_EXTERNAL_SERVICES MOODLE_DOCKER_BBB_MOCK \
@@ -965,8 +1020,8 @@ testing_compose_env() {
         matrix) export MOODLE_DOCKER_MATRIX_MOCK=1 ;;
         mlbackend) export MOODLE_DOCKER_MLBACKEND=1 ;;
         faildump)
-            mkdir -p "$(state_dir "$CFG_NAME")/behatfaildumps"
-            export MOODLE_DOCKER_BEHAT_FAILDUMP="$(state_dir "$CFG_NAME")/behatfaildumps"
+            node_mkdir_p "$(state_dir "$CFG_NAME")/behatfaildumps"
+            export MOODLE_DOCKER_BEHAT_FAILDUMP="$(node_path "$(state_dir "$CFG_NAME")/behatfaildumps")"
             ;;
         app:*) export MOODLE_DOCKER_APP_VERSION="${w#app:}" ;;
         vnc) export MOODLE_DOCKER_SELENIUM_VNC_PORT=5900 ;;
@@ -978,7 +1033,10 @@ testing_compose_env() {
 
 compose_testing() {
     testing_compose_env
-    ensure_compose_fallback
+    # The shim belongs to the machine that runs the wrapper: here for a local
+    # context (see ensure_compose_fallback), in a private temporary directory on
+    # the node, made in the same round trip that runs it (see compose_at_daemon).
+    node_remote || ensure_compose_fallback
     # moodle-docker-compose prints informational lines to stdout (see
     # COMPOSE_TESTING_NOISE). Filter them, but keep the exit status of the
     # underlying command: a plain `cmd | grep -v` pipeline would report grep's
@@ -994,14 +1052,15 @@ compose_testing() {
     # changed: every command of that instance has to see the same set of files,
     # or 'exec' and 'ps' would rebuild what 'up' just created.
     #
-    # The extra file is given as the first argument of the wrapper, which appends
-    # its own '-f' list in front: 'docker compose -f A ... -f B -f C <command>',
-    # the only position where compose accepts a file list.
+    # The file is given as the first argument of the wrapper, which appends its
+    # own '-f' list in front: 'docker compose -f A ... -f B -f C <command>',
+    # the only position where compose accepts a file list. It is state of the
+    # machine the instance lives on, so it is looked for - and named - there.
     local pubfile=()
     local candidate
     candidate="$(publish_file "$CFG_NAME")"
-    [ -f "$candidate" ] && pubfile=(-f "$candidate")
-    ( "$MOODLE_DOCKER_DIR/bin/moodle-docker-compose" ${pubfile[@]+"${pubfile[@]}"} "$@"; printf '%s' "$?" >"$rcfile" ) |
+    node_path_test -f "$candidate" && pubfile=(-f "$(node_path "$candidate")")
+    ( compose_at_daemon ${pubfile[@]+"${pubfile[@]}"} "$@"; printf '%s' "$?" >"$rcfile" ) |
         grep --line-buffered -vE "$COMPOSE_TESTING_NOISE"
     rc="$(cat "$rcfile" 2>/dev/null)"
     rm -f "$rcfile"
@@ -2338,14 +2397,13 @@ cmd_ls() {
     if [ $json -eq 1 ]; then
         local json_out="["
         local first=1
-        [ -d "$INSTANCES_DIR" ] || { echo '[]'; return 0; }
+        node_path_test -d "$INSTANCES_DIR" || { echo '[]'; return 0; }
         local dir name status plugins_json firstp p
-        for dir in "$INSTANCES_DIR"/*/; do
-            [ -d "$dir" ] || continue
-            name="$(basename "$dir")"
+        for name in $(node_instances); do
+            dir="$(state_dir "$name")"
             read_config "$name"
             status="stopped"
-            if docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .; then
+            if instance_is_up "$name"; then
                 status="running"
             fi
 
@@ -2400,14 +2458,13 @@ cmd_ls() {
     if [ $long -eq 1 ]; then
         printf '%-14s %-9s %-9s %-6s %-9s %-20s %-6s %-12s %-30s %s\n' \
             NAME VERSION MODE PORT STATUS CREATED 'SIZE' DB BASE_IMAGE PLUGINS
-        [ -d "$INSTANCES_DIR" ] || return 0
+        node_path_test -d "$INSTANCES_DIR" || return 0
         local dir name status plugins_str created host_size base_img
-        for dir in "$INSTANCES_DIR"/*/; do
-            [ -d "$dir" ] || continue
-            name="$(basename "$dir")"
+        for name in $(node_instances); do
+            dir="$(state_dir "$name")"
             read_config "$name"
             status="stopped"
-            if docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .; then
+            if instance_is_up "$name"; then
                 status="running"
             fi
             plugins_str=""
@@ -2424,14 +2481,13 @@ cmd_ls() {
         done
     else
         printf '%-14s %-9s %-9s %-6s %-9s %s\n' NAME VERSION MODE PORT STATUS PLUGINS
-        [ -d "$INSTANCES_DIR" ] || return 0
+        node_path_test -d "$INSTANCES_DIR" || return 0
         local dir name status plugins_str
-        for dir in "$INSTANCES_DIR"/*/; do
-            [ -d "$dir" ] || continue
-            name="$(basename "$dir")"
+        for name in $(node_instances); do
+            dir="$(state_dir "$name")"
             read_config "$name"
             status="stopped"
-            if docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .; then
+            if instance_is_up "$name"; then
                 status="running"
             fi
             plugins_str=""
@@ -2478,10 +2534,10 @@ cmd_inspect() {
         exit 1
     fi
 
-    [ -d "$INSTANCES_DIR" ] || die "No instances directory: $INSTANCES_DIR"
-    if [ ! -f "$(state_dir "$NAME")/config.env" ]; then
+    node_path_test -d "$INSTANCES_DIR" || die "No instances directory: $INSTANCES_DIR"
+    if ! node_path_test -f "$(state_dir "$NAME")/config.env"; then
         local avail
-        avail=$(ls "$INSTANCES_DIR" 2>/dev/null | tr '\n' ' ')
+        avail=$(node_instances | tr '\n' ' ')
         die "No such instance: '$NAME'. Available: ${avail:-<none>}"
     fi
 
@@ -2490,7 +2546,7 @@ cmd_inspect() {
     dir="$(state_dir "$NAME")"
 
     local status="stopped"
-    if docker ps -q -f "label=com.docker.compose.project=moodle-${NAME}" | grep -q .; then
+    if instance_is_up "$NAME"; then
         status="running"
     fi
 
@@ -3234,8 +3290,14 @@ job_detach() {
 # Everything the CLI needs to keep *outside* the repo: the job registry (which
 # has its own comment block above) and the lock directory. $HOME, not the repo,
 # because a re-provisioning rsync of a checkout must not delete either, and
-# because a lock only ever means something to the machine that holds it.
+# because a lock only ever means something to the machine that holds it. With a
+# remote context that machine is the node, and it answers for itself
+# (see fleet_node_context): this machine's $HOME says nothing about it.
 matrix_home() {
+    if node_remote; then
+        printf '%s\n' "${NODE_MATRIX_HOME:-$HOME/.moodle-matrix}"
+        return 0
+    fi
     echo "${MOODLE_MATRIX_DIR:-$HOME/.moodle-matrix}"
 }
 
@@ -3673,9 +3735,9 @@ matrix_cells_path() {
 
 matrix_devices_path() {
     if [ -n "$MATRIX_DEVICES_FILE" ]; then
-        echo "$MATRIX_DEVICES_FILE"
+        node_path "$MATRIX_DEVICES_FILE"
     else
-        echo "$ROOT/devices.conf"
+        node_path "$ROOT/devices.conf"
     fi
 }
 
@@ -3952,14 +4014,24 @@ device_class() {
 # Loads the device pool into parallel arrays. Parallel arrays and not an
 # associative one: the Mac's bash 3.2 has none, and the pool is tiny.
 devices_load() {
-    local file line
+    local file line body
     file="$(matrix_devices_path)"
     DEV_NAMES=()
     DEV_TYPES=()
     DEV_BROWSERS=()
     DEV_ENDPOINTS=()
     DEV_NOTES=()
-    [ -f "$file" ] || return 1
+    # The pool is per machine and it lives on the machine that owns the context:
+    # with a remote context the file is read there (see the node section) and
+    # parsed here, so the parser - and every message built from it - stays one
+    # piece of code.
+    if node_remote; then
+        node_path_test -f "$file" || return 1
+        body="$(node_run "cat $(ctx_shell_quote "$file")")" || return 1
+    else
+        [ -f "$file" ] || return 1
+        body="$(cat "$file")"
+    fi
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in '' | '#'*) continue ;; esac
         local dname dtype dbrowser dendpoint dnote
@@ -3974,7 +4046,9 @@ devices_load() {
         DEV_BROWSERS+=("$dbrowser")
         DEV_ENDPOINTS+=("$dendpoint")
         DEV_NOTES+=("$dnote")
-    done <"$file"
+    done <<EOF
+$body
+EOF
     return 0
 }
 
@@ -4501,38 +4575,51 @@ fleet_serves() {
     esac
 }
 
-# The lock state of one device, in one short word for the table: free, busy, or
-# stale. The lock is a directory holding the holder's pid (see acquire_locks), so
-# 'busy' is a real holder and 'stale' is a lock somebody left behind - the next
-# cell takes it over instead of waiting for it. Two functions rather than one
-# with a separator, so that no parsing is involved.
-fleet_lock_state() {
-    local dir pid
-    dir="$(lock_dir "device:$1")"
+# One device's lock, as the machine that holds it sees it: '<state> <pid>', with
+# state free (no lock), busy (a live holder) or stale (a lock somebody left
+# behind). Read where the lock is, because a pid only means something on the
+# machine that wrote it; FLEET_LOCKS (see fleet_locks_read) already holds the
+# answer for the whole pool when the context is a node.
+fleet_lock_facts() {
+    local name="$1" dir pid line
+    if [ -n "${FLEET_LOCKS:-}" ]; then
+        line="$(printf '%s\n' "$FLEET_LOCKS" | awk -v n="$name" '$1 == n { print $2, $3; exit }')"
+        if [ -n "$line" ]; then
+            printf '%s\n' "$line"
+            return 0
+        fi
+    fi
+    dir="$(lock_dir "device:$name")"
     if [ ! -d "$dir" ]; then
-        printf 'free'
+        printf 'free ?\n'
         return 0
     fi
     pid="$(cat "$dir/pid" 2>/dev/null || true)"
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-        printf 'busy'
+        printf 'busy %s\n' "$pid"
     else
-        printf 'stale'
+        printf 'stale %s\n' "${pid:-?}"
     fi
+}
+
+# The lock state of one device, in one short word for the table: free, busy, or
+# stale. The lock is a directory holding the holder's pid (see acquire_locks), so
+# 'busy' is a real holder and 'stale' is a lock somebody left behind - the next
+# cell takes it over instead of waiting for it. Two functions rather than one
+# with a separator, so that no parsing is involved: both read fleet_lock_facts.
+fleet_lock_state() {
+    fleet_lock_facts "$1" | awk '{ print $1 }'
 }
 
 # The sentence that goes under the device line, empty when there is nothing to
 # explain. A bare "in use" would make an abandoned run look like a busy device.
 fleet_lock_note() {
-    local dir pid
-    dir="$(lock_dir "device:$1")"
-    [ -d "$dir" ] || return 0
-    pid="$(cat "$dir/pid" 2>/dev/null || true)"
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-        printf 'lock held by pid %s' "$pid"
-    else
-        printf 'lock left by pid %s, which is gone: the next cell takes it over' "${pid:-?}"
-    fi
+    local state pid
+    read -r state pid <<<"$(fleet_lock_facts "$1")"
+    case "$state" in
+    busy) printf 'lock held by pid %s' "$pid" ;;
+    stale) printf 'lock left by pid %s, which is gone: the next cell takes it over' "$pid" ;;
+    esac
 }
 
 # moodle fleet [--json]
@@ -4555,7 +4642,15 @@ cmd_fleet() {
     done
 
     local machine devices_file
-    machine="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+    # Everything below is about one machine - the one that owns the context - and
+    # its name and its home have to come from there, not from here. If it will not
+    # say, the answer cannot be given: reporting the device locks of *this*
+    # machine as if they were the node's would be worse than no answer.
+    if node_remote && ! fleet_node_context; then
+        echo "NODE: UNKNOWN - $NODE_TARGET did not say what it is (no answer to hostname and \$HOME)." >&2
+        return 2
+    fi
+    machine="$(daemon_hostname)"
     devices_file="$(matrix_devices_path)"
 
     # --- the instances, and whether each one can run the suite ---
@@ -4567,11 +4662,10 @@ cmd_fleet() {
     FLEET_I_SUITE=()
     FLEET_I_WHY=()
     local dir name i mode version port up suite why
-    if [ -d "$INSTANCES_DIR" ]; then
-        for dir in "$INSTANCES_DIR"/*/; do
-            [ -d "$dir" ] || continue
-            name="$(basename "$dir")"
-            if [ ! -f "$dir/config.env" ]; then
+    if node_path_test -d "$INSTANCES_DIR"; then
+        for name in $(node_instances); do
+            dir="$(state_dir "$name")"
+            if ! node_path_test -f "$dir/config.env"; then
                 # An instance directory with no config.env is one 'moodle up'
                 # cannot start: named and told apart here rather than dropped in
                 # silence.
@@ -4589,7 +4683,7 @@ cmd_fleet() {
             version="${CFG_VERSION:-?}"
             port="${CFG_PORT:-?}"
             up="no"
-            if docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .; then
+            if instance_is_up "$name"; then
                 up="yes"
             fi
             suite="no"
@@ -4624,9 +4718,12 @@ cmd_fleet() {
     FLEET_D_SERVES=()
     FLEET_D_NOTE=()
     local pool_exists=0 pool_loaded=0
-    [ -f "$devices_file" ] && pool_exists=1
+    node_path_test -f "$devices_file" && pool_exists=1
     if [ "$pool_exists" = 1 ] && devices_load && [ ${#DEV_NAMES[@]} -gt 0 ]; then
         pool_loaded=1
+        # The locks are the node's, and a pid only means something where it was
+        # written: the state of the whole pool comes back in one round trip.
+        fleet_locks_read "${DEV_NAMES[@]}"
         for i in $(seq 0 $((${#DEV_NAMES[@]} - 1))); do
             FLEET_D_NAME+=("${DEV_NAMES[$i]}")
             FLEET_D_TYPE+=("${DEV_TYPES[$i]}")
@@ -4719,7 +4816,7 @@ cmd_fleet() {
         printf '{\n'
         printf '  "machine": "%s",\n' "$(json_str "$machine")"
         printf '  "context": "%s",\n' "$(json_str "$MOODLE_CONTEXT")"
-        printf '  "instances_dir": "%s",\n' "$(json_str "$INSTANCES_DIR")"
+        printf '  "instances_dir": "%s",\n' "$(json_str "$(node_path "$INSTANCES_DIR")")"
         printf '  "devices_file": "%s",\n' "$(json_str "$devices_file")"
         printf '  "rule": "%s",\n' "$(json_str "only a testing instance can run the suite; a dev instance cannot")"
         printf '  "instances": ['
@@ -4768,7 +4865,7 @@ cmd_fleet() {
     printf '  machine:  %s\n' "$machine"
     printf '  context:  %s\n' "$MOODLE_CONTEXT"
     printf '  reads:    %s (instances), %s (device pool), %s (pool locks)\n' \
-        "$INSTANCES_DIR" "$devices_file" "$(matrix_home)/locks"
+        "$(node_path "$INSTANCES_DIR")" "$devices_file" "$(matrix_home)/locks"
     echo "  rule:     only a *testing* instance runs the suite ('moodle test' refuses a dev one)"
     echo ""
 
@@ -6194,11 +6291,13 @@ EOF
 # failures share the exit code and look nothing alike to a human: the name does
 # not resolve, the host answers but refuses this machine (key or agent), or the
 # host cannot be reached at all. <label> is the verdict word printed in front of
-# the diagnosis ('CODE', 'PAYLOAD'). Prints nothing and returns 0 when the
-# target answers; prints the diagnosis and returns 2 when it does not.
+# the diagnosis ('CODE', 'PAYLOAD', 'NODE'). Prints nothing and returns 0 when the
+# target answers; prints the diagnosis and returns 2 when it does not. -n: this is
+# a question, and it is asked before the command runs, so it must not be the ssh
+# that eats what the operator piped in (`echo x | moodle exec <i> -- cat`).
 ctx_ssh_probe() {
     local target="$1" label="$2" probe_err
-    if probe_err="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" true 2>&1)"; then
+    if probe_err="$(ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$target" true 2>&1)"; then
         return 0
     fi
     case "$probe_err" in
@@ -6672,21 +6771,27 @@ node_context_arg() {
 # The pieces both subcommands need: a known context, and - when it is not this
 # machine - the ssh target and the root of the project tree over there. Fills
 # NODE_TARGET and NODE_ROOT; returns 1 when the context *is* this machine (there
-# is no node to deliver to), and dies when the context names no node at all.
+# is no other machine to ask), and dies when the context names no node at all.
+# Resolved once per run: a single command asks several times - once per instance,
+# once per operation - and the answer cannot change while it runs.
 node_resolve() {
-    ctx_validate name-only
-    NODE_TARGET=""
-    NODE_ROOT=""
-    if ! ctx_is_remote "$MOODLE_CONTEXT"; then
-        return 1
+    if [ -z "${NODE_RESOLVED:-}" ]; then
+        ctx_validate name-only
+        NODE_TARGET=""
+        NODE_ROOT=""
+        if ctx_is_remote "$MOODLE_CONTEXT"; then
+            NODE_TARGET="$(ctx_field "$MOODLE_CONTEXT" ssh-target)"
+            NODE_ROOT="$(ctx_root "$MOODLE_CONTEXT")"
+            [ -n "$NODE_TARGET" ] ||
+                die "Docker context '$MOODLE_CONTEXT' has no ssh target in $CONTEXTS_FILE, so there is no node to ask."
+            [ -n "$NODE_ROOT" ] ||
+                die "Docker context '$MOODLE_CONTEXT' has no remote-root in $CONTEXTS_FILE, so there is nowhere on it to work."
+            NODE_RESOLVED="yes"
+        else
+            NODE_RESOLVED="no"
+        fi
     fi
-    NODE_TARGET="$(ctx_field "$MOODLE_CONTEXT" ssh-target)"
-    NODE_ROOT="$(ctx_root "$MOODLE_CONTEXT")"
-    [ -n "$NODE_TARGET" ] ||
-        die "Docker context '$MOODLE_CONTEXT' has no ssh target in $CONTEXTS_FILE, so there is no node to deliver the payload to."
-    [ -n "$NODE_ROOT" ] ||
-        die "Docker context '$MOODLE_CONTEXT' has no remote-root in $CONTEXTS_FILE, so there is nowhere to put the payload."
-    return 0
+    [ "$NODE_RESOLVED" = "yes" ]
 }
 
 cmd_node() {
@@ -6843,6 +6948,284 @@ EOF
     echo "Error: the payload did not come back identical from $target:$(node_payload_dir "$root")" >&2
     echo "PAYLOAD: MISALIGNED - the copy and this machine disagree"
     return 1
+}
+
+# --- The node: the machine that owns a context runs the docker work ----------
+#
+# This CLI runs on the machine the operator is sitting at. Everything that only
+# means something next to a Docker daemon - `docker ps`, `docker compose`, `du`
+# and `stat` on an instance tree, and the reading of instances/<name>/config.env,
+# which is state of that machine - is executed on the machine that owns the
+# context, over ssh, with that machine's paths. What travels is the operation,
+# not the code: reading the arguments, deciding what to ask and formatting the
+# answer stay here (see node_commands, used by main()).
+#
+# A node therefore needs the payload and nothing else: no clone of this tree, no
+# copy of this script. 'moodle node prepare' puts the payload there, and the
+# compose wrapper inside it resolves its own asset directory from its own
+# location, so the file list it builds is the node's.
+#
+# With a local context every function below takes its local branch and nothing
+# changes: the option that turns this on is the context, and a machine that owns
+# its instances keeps behaving exactly as it did.
+
+# True when the docker work of this run happens on another machine. main()
+# resolves the node before one of these commands runs and fills NODE_TARGET and
+# NODE_ROOT (see node_resolve); with a local context both stay empty.
+node_remote() {
+    [ -n "${NODE_ROOT:-}" ]
+}
+
+# Commands the CLI orchestrates here and executes on the node one operation at a
+# time, through the functions below. Every other command still goes through
+# context_exec - the whole command handed over over ssh - which needs this script
+# on the other machine; these four are the ones that no longer do.
+node_commands() {
+    printf '%s\n' ls inspect fleet exec
+}
+
+# The path of something that lives in this tree, on the machine that owns the
+# context. A node holds the same tree - a clone, or what the provisioning
+# procedure copied - and contexts.conf names its root, so a path translates by
+# swapping that root. A path outside the tree is not over there and comes back
+# unchanged, and that is also the whole answer for a local context.
+node_path() {
+    local path="${1:-}"
+    if ! node_remote; then
+        printf '%s\n' "$path"
+        return 0
+    fi
+    case "$path" in
+    "$ROOT") printf '%s\n' "$NODE_ROOT" ;;
+    "$ROOT"/*) printf '%s\n' "$NODE_ROOT${path#"$ROOT"}" ;;
+    *) printf '%s\n' "$path" ;;
+    esac
+}
+
+# Runs one shell snippet where the docker daemon is: here for a local context, on
+# the node over ssh for a remote one. The snippet is written in terms of the
+# node's paths - the ones node_path just translated - and its output and its
+# status come back untouched. BatchMode and a connect timeout, like every other
+# ssh in this CLI: this runs while the operator waits.
+#
+# -n, and stdin from /dev/null, because every snippet this runs is a *question* -
+# "is it there", "what does docker say", "what is in that file" - and none of
+# them reads standard input. Without it the first question would swallow what the
+# operator piped in, and `echo x | moodle exec <instance> -- cat` would reach the
+# container with nothing: the compose call is the second ssh, not the first. The
+# one thing that must see the pipe is node_run_stream.
+node_run() {
+    if node_remote; then
+        ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$NODE_TARGET" "$1"
+    else
+        bash -c "$1" </dev/null
+    fi
+}
+
+# The same, with this machine's standard input passed through: the wrapper that
+# speaks to the daemon has to see what the operator is piping into it, exactly as
+# it did when the whole command was delegated over one ssh.
+node_run_stream() {
+    if node_remote; then
+        ssh -o BatchMode=yes -o ConnectTimeout=10 "$NODE_TARGET" "$1"
+    else
+        bash -c "$1"
+    fi
+}
+
+# True when a path exists on the machine that owns the context. Instance state
+# (config.env, publish.yml, the www tree) lives there, so 'is it there' has to be
+# asked there; <test> is the one the shell builtin takes (-f, -d, -x).
+node_path_test() {
+    local test="$1" path="$2"
+    if ! node_remote; then
+        test "$test" "$path"
+        return $?
+    fi
+    node_run "test $test $(ctx_shell_quote "$(node_path "$path")")"
+}
+
+# Creates a directory on the machine that owns the context: it is state of that
+# machine, written next to the instance it belongs to.
+node_mkdir_p() {
+    if node_remote; then
+        node_run "mkdir -p $(ctx_shell_quote "$(node_path "$1")")"
+    else
+        mkdir -p "$1"
+    fi
+}
+
+# Names of the instances of the machine that owns the context, one per line: the
+# directories under instances/ (a directory without a config.env is named too -
+# see cmd_fleet: it is a leftover worth showing, not something to drop in
+# silence). The names are single tokens - docker's project name rule for
+# 'moodle-<name>' leaves no room for whitespace - so the callers may read this
+# with a 'for'. Its instances are not this machine's, and this is the list every
+# listing starts from.
+node_instances() {
+    local dir
+    if node_remote; then
+        node_run "cd $(ctx_shell_quote "$(node_path "$INSTANCES_DIR")") 2>/dev/null || exit 0
+for d in */; do [ -d \"\$d\" ] && printf '%s\n' \"\${d%/}\"; done
+true"
+        return $?
+    fi
+    for dir in "$INSTANCES_DIR"/*/; do
+        [ -d "$dir" ] || continue
+        printf '%s\n' "$(basename "$dir")"
+    done
+}
+
+# `docker <args>`, run where the daemon is. Docker answers about the machine it
+# runs on and knows nothing about this one, so every docker question an
+# orchestrated command asks goes through here, and one piece of code answers for
+# a local context and for a node both.
+daemon_docker() {
+    local arg args=""
+    if ! node_remote; then
+        docker "$@"
+        return $?
+    fi
+    for arg in "$@"; do args="$args $(ctx_shell_quote "$arg")"; done
+    node_run "docker$args"
+}
+
+# True when the instance's compose project has a container up, on the machine
+# that owns it. For a node the whole list of running projects is asked once and
+# reused: 'is this one up' is the same question for every instance, and a round
+# trip per instance would make a listing as slow as the number of instances.
+instance_is_up() {
+    local name="$1"
+    if node_remote; then
+        if [ "${DAEMON_PROJECTS_READ:-0}" != "1" ]; then
+            DAEMON_PROJECTS="$(daemon_docker ps --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null | sort -u)"
+            DAEMON_PROJECTS_READ=1
+        fi
+        printf '%s\n' "$DAEMON_PROJECTS" | grep -qx "moodle-${name}"
+        return $?
+    fi
+    docker ps -q -f "label=com.docker.compose.project=moodle-${name}" | grep -q .
+}
+
+# What the node has to say about itself, asked once by 'moodle fleet': its name,
+# and where it keeps what lives outside this tree (the job registry and the
+# device locks). $HOME and MOODLE_MATRIX_DIR are properties of that machine, and
+# the name in the report has to be the name of the machine the report is about.
+fleet_node_context() {
+    local out
+    out="$(node_run '
+        printf "%s\n" "$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+        printf "%s\n" "${MOODLE_MATRIX_DIR:-$HOME/.moodle-matrix}"')" || return 1
+    NODE_HOSTNAME="$(printf '%s\n' "$out" | sed -n 1p)"
+    NODE_MATRIX_HOME="$(printf '%s\n' "$out" | sed -n 2p)"
+    return 0
+}
+
+# The name of the machine that owns the context.
+daemon_hostname() {
+    if node_remote; then
+        printf '%s\n' "${NODE_HOSTNAME:-${NODE_TARGET:-unknown}}"
+        return 0
+    fi
+    hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown
+}
+
+# The docker-compose compatibility shim, as text: the vendored wrapper falls back
+# to a standalone `docker-compose` when it does not recognise the Compose CLI's
+# version, and neither Docker Desktop nor a fresh node ships one. It is written
+# to .tools/ here (see ensure_compose_fallback) and into a private temporary
+# directory on a node, and it is the same four lines in both places.
+compose_shim_body() {
+    cat <<'SHIM'
+#!/bin/sh
+# Generated by the `moodle` CLI. The vendored moodle-docker wrapper falls back
+# to the legacy `docker-compose` executable when it fails to recognise the
+# installed Compose version. Docker Desktop no longer ships that binary, so
+# point it at the Compose CLI plugin instead. Safe to delete; recreated on use.
+exec docker compose "$@"
+SHIM
+}
+
+# The environment the wrapper and the compose fragments read, as a list of
+# VAR=<quoted value> ready for `env` on the node. The CLI computes it here
+# (testing_compose_env) and none of it depends on the machine, which is why it
+# can simply travel; what depends on the machine are the paths inside it, and
+# those are already the node's. Only the MOODLE_/COMPOSE_ namespace and the few
+# version variables the fragments interpolate are forwarded: PATH and HOME
+# belong to the machine that runs the daemon and are left alone.
+compose_env_for_node() {
+    local name out=""
+    for name in ${!MOODLE_@}; do
+        case "$name" in
+        MOODLE_CONTEXT | MOODLE_UNATTENDED) continue ;;
+        esac
+        out="$out $(ctx_shell_quote "$name=${!name}")"
+    done
+    for name in ${!COMPOSE_@} BASE_TAG NODE_VERSION PG_VERSION PORT PHP_VERSION; do
+        out="$out $(ctx_shell_quote "$name=${!name}")"
+    done
+    printf '%s' "$out"
+}
+
+# Runs the vendored wrapper where the daemon is. The wrapper is the *node's*
+# copy, inside the payload, because the asset directory it composes its file list
+# from is its own location; and the shim it falls back to is made in the same
+# round trip, because a node has no `docker-compose` either. One ssh, one status.
+compose_at_daemon() {
+    local wrapper="$MOODLE_DOCKER_DIR/bin/moodle-docker-compose" arg args="" body
+    if ! node_remote; then
+        "$wrapper" "$@"
+        return $?
+    fi
+    wrapper="$(node_path "$wrapper")"
+    for arg in "$@"; do args="$args $(ctx_shell_quote "$arg")"; done
+    body="$(compose_shim_body)"
+    # node_run_stream and not node_run: the wrapper is the one thing here that
+    # may be reading what the operator pipes in (`moodle exec <i> -- cat`).
+    node_run_stream "d=\$(mktemp -d) || exit 1
+printf '%s' $(ctx_shell_quote "$body") >\"\$d/docker-compose\"
+chmod +x \"\$d/docker-compose\"
+export PATH=\"\$d:\$PATH\"
+env$(compose_env_for_node) $(ctx_shell_quote "$wrapper")$args
+rc=\$?
+rm -rf \"\$d\"
+exit \$rc"
+}
+
+# Reads the state of the whole device pool's locks from the machine that holds
+# them, in one round trip, and leaves it in FLEET_LOCKS ('<device> <state>
+# <pid>', one line per device). A lock is a directory holding the holder's pid
+# (see acquire_locks), and a pid only means something on the machine that wrote
+# it, so the three-way decision - free, busy, stale - is taken there. The wording
+# of the note stays here (fleet_lock_note). Silent for a local context, where the
+# locks are read one by one, as they always were.
+fleet_locks_read() {
+    node_remote || return 0
+    local dirs="" name line out i=0
+    local names=("$@")
+    for name in "$@"; do
+        dirs="$dirs $(ctx_shell_quote "$(node_path "$(lock_dir "device:$name")")")"
+    done
+    if ! out="$(node_run "
+        for d in$dirs; do
+            if [ ! -d \"\$d\" ]; then printf 'free ?\n'; continue; fi
+            p=\$(cat \"\$d/pid\" 2>/dev/null)
+            if [ -n \"\$p\" ] && kill -0 \"\$p\" 2>/dev/null; then printf 'busy %s\n' \"\$p\"
+            else printf 'stale %s\n' \"\${p:-?}\"; fi
+        done")"; then
+        return 1
+    fi
+    FLEET_LOCKS=""
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        [ -n "${names[$i]:-}" ] || break
+        FLEET_LOCKS="${FLEET_LOCKS}${FLEET_LOCKS:+
+}${names[$i]} $line"
+        i=$((i + 1))
+    done <<EOF
+$out
+EOF
+    return 0
 }
 
 # SHA-256 of a local file, with whichever tool is available (sha256sum on Linux,
@@ -7207,6 +7590,26 @@ main() {
         cmd_node "$@"
         return $?
     fi
+
+    # Commands whose docker work is executed on the node one operation at a time
+    # (see the node section). They run *here*: the node needs the payload and not
+    # a copy of this script, so they must not go through context_exec, which would
+    # run them over there. They do not go through ctx_validate either, which
+    # deploys the code and dies with its own message on an unreachable target;
+    # they ask the node first, with ctx_ssh_probe, so that the three ways of not
+    # answering are named, and they come back with their own status.
+    case " $(node_commands | tr '\n' ' ') " in
+    *" $COMMAND "*)
+        ctx_validate name-only
+        if ctx_is_remote "$MOODLE_CONTEXT"; then
+            node_resolve
+            ctx_ssh_probe "$NODE_TARGET" NODE || return 2
+            echo "[node: $MOODLE_CONTEXT -> $NODE_TARGET:$NODE_ROOT: the docker work runs there]" >&2
+        fi
+        "cmd_$COMMAND" "$@"
+        return $?
+        ;;
+    esac
 
     ctx_validate
 
