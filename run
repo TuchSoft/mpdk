@@ -1692,6 +1692,11 @@ Detached jobs (long commands that outlive this session)
   job status <id>                        status, exit code, duration, log tail
   job log <id>                           the full log
 
+Suites (one suite cut into parts, run on several instances)
+  suite run [options]                            freeze the division, prove the
+                                                 parts tile the suite, then run them
+  suite check [options]                          the coverage check alone
+
 Matrices (one suite, several simulated environments)
   matrix run <name> <plugin...> [--cells <file>]   one detached run per cell
   matrix status [<run-id>]                         cells, device, state, outcome
@@ -2185,6 +2190,96 @@ Examples:
   moodle --docker-context z420 publish learnflow-1          # what is it on?
   moodle --docker-context z420 publish learnflow-1 off
 EOF
+}
+
+
+usage_suite() {
+    cat <<'EOF'
+Usage: moodle suite run [options]
+       moodle suite check [options]
+
+Run one Behat suite cut into parts, on several instances at once.
+
+Why this exists: 'moodle test' filters a suite by component tag *inside one*
+instance, so it never uses Moodle's own division. This runs the suite the way
+Moodle intends it to be run in parallel - one part per Behat run site ("slot") -
+and it does it without hoping that the instances agree:
+
+  1. it freezes the input the division is computed from, so every instance cuts
+     the suite the same way;
+  2. it checks the result *before* spending any browser time: the scenarios each
+     part would run are read with '--dry-run --format=moodle_list', the parts are
+     unioned, and the union is compared with the whole suite. One scenario missing
+     or doubled and nothing is launched;
+  3. only then it runs the parts, each one writing its own JUnit.
+
+The launcher itself lives in scripts/suite-run.sh and travels in the payload that
+'moodle node prepare' puts on the node, so this command works against a node
+without deploying anything.
+
+Options are the launcher's and are passed through unchanged:
+  --suite NAME      Behat suite                        (default: learnflow)
+  --tags EXPR       Behat tags filter, e.g. @theme_learnflow
+  --instances LIST  comma-separated instances          (default: the first two
+                                                       running testing instances)
+  --slots N         slots (run sites) per instance     (default: 3)
+  --posts N         workstations to fill               (default: min(nproc-1, 6))
+  --head NAME       instance that freezes the division (default: first of --instances)
+  --collect DIR     copy the artifacts out of the containers at the end
+  --regen-weights   regenerate the frozen weights even when the copies agree
+  Run 'moodle suite run -h' for the rest.
+
+  run      freeze, check, launch, and a per-part summary
+  check    stop after the coverage check: launch nothing, say what would run
+
+Examples:
+  moodle --docker-context z420 suite check --suite learnflow --instances learnflow-1,learnflow-2
+  moodle --docker-context z420 suite run --suite learnflow --tags @theme_learnflow
+
+Global options:
+      --docker-context <name>    which machine owns the instances (contexts.conf).
+EOF
+}
+
+# moodle suite run|check [options...]
+#
+# The launcher drives the instances with 'docker exec', so it has to run where
+# their daemon is: on the node for a remote context, here for a local one. That is
+# what node_run does. Nothing is deployed for this: the script is part of the
+# payload, which is the same code this tree has.
+cmd_suite() {
+    local sub="${1:-}"
+    case "$sub" in
+    "" | -h | --help)
+        usage_suite
+        return 0
+        ;;
+    run | check)
+        shift
+        ;;
+    *)
+        die "Unknown 'suite' subcommand: $sub (see: moodle suite -h)"
+        ;;
+    esac
+
+    local script
+    if node_remote; then
+        script="$(node_payload_dir "$NODE_ROOT")/scripts/suite-run.sh"
+    else
+        script="$ROOT/scripts/suite-run.sh"
+    fi
+    if ! node_path_test -f "$script"; then
+        die "The launcher is not there: $script
+  On a node it comes with the payload - run: moodle --docker-context $MOODLE_CONTEXT node prepare"
+    fi
+
+    # The arguments keep their shape: each one is quoted for the other shell.
+    local args="" a
+    for a in "$@"; do
+        args="$args $(ctx_shell_quote "$a")"
+    done
+
+    node_run "bash $(ctx_shell_quote "$script")$args"
 }
 
 
@@ -7221,7 +7316,7 @@ node_remote() {
 # context_exec - the whole command handed over over ssh - which needs this script
 # on the other machine; these four are the ones that no longer do.
 node_commands() {
-    printf '%s\n' ls inspect fleet exec
+    printf '%s\n' ls inspect fleet exec suite
 }
 
 # The path of something that lives in this tree, on the machine that owns the
