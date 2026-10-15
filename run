@@ -6254,13 +6254,35 @@ cmd_selfcheck() {
 
     echo "moodle selfcheck: the CLI code of this machine against docker context '$MOODLE_CONTEXT'"
     echo "  target: $target:$root"
-    echo "  code tree: $(ctx_code_files | tr '\n' ' ')"
 
-    if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" true; then
-        echo "CODE: UNKNOWN - cannot reach $target over ssh"
+    # Ask the target first, and read what ssh says instead of letting it print a
+    # raw error inside this command's output. Three failures share the exit code
+    # and look nothing alike to a human: the name does not resolve, the host
+    # answers but refuses us, or the host cannot be reached at all.
+    local probe_err
+    if ! probe_err="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" true 2>&1)"; then
+        case "$probe_err" in
+        *"Could not resolve hostname"*)
+            echo "CODE: UNKNOWN - the name in the ssh target does not resolve here."
+            echo "  Use a literal address in $CONTEXTS_FILE (a name that depends on mDNS stops working when that service does)."
+            ;;
+        *"Permission denied"* | *"publickey"*)
+            echo "CODE: UNKNOWN - the host answers, but ssh refuses this machine (key or agent)."
+            ;;
+        *"timed out"* | *"No route to host"* | *"Connection refused"* | *"Network is unreachable"*)
+            echo "CODE: UNKNOWN - $target is not reachable from here."
+            ;;
+        *)
+            echo "CODE: UNKNOWN - cannot reach $target over ssh."
+            ;;
+        esac
+        echo "  ssh said: $(printf '%s' "$probe_err" | head -1)"
         return 2
     fi
-    if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" "test -d $(ctx_shell_quote "$root")"; then
+
+    echo "  code tree: $(ctx_code_files | tr '\n' ' ')"
+
+    if ! probe_err="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" "test -d $(ctx_shell_quote "$root")" 2>&1)"; then
         echo "CODE: UNKNOWN - there is no $root on $target"
         return 2
     fi
