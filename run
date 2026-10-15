@@ -1490,6 +1490,10 @@ The park (what this machine can run - instances, devices, and what is not here)
 
 Meta
   init | selfupdate | availablehost
+  node prepare [context]                 put the payload this machine builds with
+                                         onto the node (tar over ssh, ~430 KB)
+  node status [context]                  is the payload on the node this one?
+                                         (exit 0 aligned, 1 differs)
   selfcheck                              is the CLI code on the target the code here?
                                          (exit 0 aligned, 1 misaligned; --sync deploys)
 
@@ -6185,6 +6189,37 @@ EOF
     return "$failed"
 }
 
+# Asks a target whether it answers at all over ssh, and reads what ssh says
+# instead of letting it print a raw error inside the command's output. Three
+# failures share the exit code and look nothing alike to a human: the name does
+# not resolve, the host answers but refuses this machine (key or agent), or the
+# host cannot be reached at all. <label> is the verdict word printed in front of
+# the diagnosis ('CODE', 'PAYLOAD'). Prints nothing and returns 0 when the
+# target answers; prints the diagnosis and returns 2 when it does not.
+ctx_ssh_probe() {
+    local target="$1" label="$2" probe_err
+    if probe_err="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" true 2>&1)"; then
+        return 0
+    fi
+    case "$probe_err" in
+    *"Could not resolve hostname"*)
+        echo "$label: UNKNOWN - the name in the ssh target does not resolve here."
+        echo "  Use a literal address in $CONTEXTS_FILE (a name that depends on mDNS stops working when that service does)."
+        ;;
+    *"Permission denied"* | *"publickey"*)
+        echo "$label: UNKNOWN - the host answers, but ssh refuses this machine (key or agent)."
+        ;;
+    *"timed out"* | *"No route to host"* | *"Connection refused"* | *"Network is unreachable"*)
+        echo "$label: UNKNOWN - $target is not reachable from here."
+        ;;
+    *)
+        echo "$label: UNKNOWN - cannot reach $target over ssh."
+        ;;
+    esac
+    echo "  ssh said: $(printf '%s' "$probe_err" | head -1)"
+    return 2
+}
+
 usage_selfcheck() {
     cat <<'EOF'
 Usage: moodle selfcheck [--sync]
@@ -6255,30 +6290,10 @@ cmd_selfcheck() {
     echo "moodle selfcheck: the CLI code of this machine against docker context '$MOODLE_CONTEXT'"
     echo "  target: $target:$root"
 
-    # Ask the target first, and read what ssh says instead of letting it print a
-    # raw error inside this command's output. Three failures share the exit code
-    # and look nothing alike to a human: the name does not resolve, the host
-    # answers but refuses us, or the host cannot be reached at all.
+    # Ask the target first, in the one place that knows how to tell the three
+    # ways of not answering apart (see ctx_ssh_probe).
     local probe_err
-    if ! probe_err="$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$target" true 2>&1)"; then
-        case "$probe_err" in
-        *"Could not resolve hostname"*)
-            echo "CODE: UNKNOWN - the name in the ssh target does not resolve here."
-            echo "  Use a literal address in $CONTEXTS_FILE (a name that depends on mDNS stops working when that service does)."
-            ;;
-        *"Permission denied"* | *"publickey"*)
-            echo "CODE: UNKNOWN - the host answers, but ssh refuses this machine (key or agent)."
-            ;;
-        *"timed out"* | *"No route to host"* | *"Connection refused"* | *"Network is unreachable"*)
-            echo "CODE: UNKNOWN - $target is not reachable from here."
-            ;;
-        *)
-            echo "CODE: UNKNOWN - cannot reach $target over ssh."
-            ;;
-        esac
-        echo "  ssh said: $(printf '%s' "$probe_err" | head -1)"
-        return 2
-    fi
+    ctx_ssh_probe "$target" CODE || return 2
 
     echo "  code tree: $(ctx_code_files | tr '\n' ' ')"
 
@@ -6353,6 +6368,481 @@ EOF
     fi
     echo "CODE: ALIGNED - $total code file(s) match $target:$root"
     return 0
+}
+
+# --- The payload: what a node needs in order to build and run containers -----
+#
+# A node does not need the whole project tree. versions/ (3.2 GB), instances/ and
+# zip/ are *data* it generates for itself; what it needs is the payload, about
+# 430 KB of code:
+#
+#   moodle-docker/              compose fragments, Apache and Mailpit assets
+#   phpmoodle/                  the build context of the dev images
+#   scripts/                    helper scripts
+#   moodle-cs.xml               the coding-standard ruleset, mounted in containers
+#   predefined-moodle-host.hst  the hosts file the containers get
+#
+# 'run' is deliberately not in it: it is the CLI's own code tree, delivered and
+# compared by selfcheck (see ctx_sync_code), and it is what makes this command
+# run at all.
+#
+# The transport is tar over ssh, not rsync: this CLI is driven from machines
+# where rsync may be missing, and what is installed on the node must not decide
+# whether a delivery is possible. The stream is written to a *temporary*
+# directory next to the payload and only then swapped in, so a transfer that is
+# interrupted leaves the node with the payload it already had, never half of a
+# new one.
+#
+# Alignment is one fingerprint: the sorted '<relative path> <sha256>' lines of
+# the whole payload, hashed together. It is computed from the *content* of the
+# files - never from dates, owners or modes - so two machines holding the same
+# payload print the same fingerprint. The per-machine configuration
+# (contexts.conf, cells.conf, devices.conf) is not part of it: it is never
+# compared and never copied.
+
+# Top-level entries of the payload, relative to the root of this tree.
+node_payload_entries() {
+    printf '%s\n' moodle-docker phpmoodle scripts moodle-cs.xml predefined-moodle-host.hst
+}
+
+# Where the payload lives on the machine that owns the context.
+node_payload_dir() {
+    printf '%s/node-payload\n' "${1%/}"
+}
+
+# Relative paths of every payload file, one per line, sorted. Editor and OS
+# droppings are skipped: they are not code, and they would make two machines
+# with the same payload look different. This one list drives the fingerprint,
+# the comparison and the tar stream, so what is measured is what travels.
+node_payload_files() {
+    local entry
+    (
+        cd "$ROOT" || exit 1
+        while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            if [ -d "$entry" ]; then
+                find "$entry" -type f \
+                    ! -name '.DS_Store' ! -name '*~' ! -name '*.swp' ! -name '*.swo' \
+                    ! -name '*.pyc' -print
+            elif [ -f "$entry" ]; then
+                printf '%s\n' "$entry"
+            fi
+        done <<EOF
+$(node_payload_entries)
+EOF
+    ) | LC_ALL=C sort
+}
+
+# Size of the payload on disk, in KB.
+node_payload_size_kb() {
+    local entry total=0 kb
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        [ -e "$ROOT/$entry" ] || continue
+        kb="$(du -sk "$ROOT/$entry" 2>/dev/null | awk '{ print $1 }')"
+        [ -n "$kb" ] || kb=0
+        total=$((total + kb))
+    done <<EOF
+$(node_payload_entries)
+EOF
+    echo "$total"
+}
+
+# '<relative path> <sha256 of its content>' per payload file, one per line.
+node_payload_manifest_local() {
+    local rel
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        printf '%s %s\n' "$rel" "$(file_sha256 "$ROOT/$rel")"
+    done <<EOF
+$(node_payload_files)
+EOF
+}
+
+# The same manifest, read off the machine that owns the context, in one ssh
+# round trip. A file that is not there is reported as MISSING, so a payload that
+# was never delivered still produces a well formed manifest, and a fingerprint
+# of its own. A file that is there and is not part of the payload is reported as
+# 'EXTRA <path>': the payload is what a node needs and nothing more, so a
+# foreign file in that directory is a difference, not a detail to hide. Errors
+# are not silenced: a quiet failure here would mean comparing against something
+# that was never read. Returns non-zero when the target could not be asked.
+node_payload_manifest_remote() {
+    local target="$1" root="$2" rel quoted="" known="" dir
+    dir="$(node_payload_dir "$root")"
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        quoted="$quoted $(ctx_shell_quote "$rel")"
+        known="$known $rel"
+    done <<EOF
+$(node_payload_files)
+EOF
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$target" "
+        d=$(ctx_shell_quote "$dir")
+        known=$(ctx_shell_quote "$known")
+        for f in$quoted; do
+            if [ -f \"\$d/\$f\" ]; then
+                if command -v sha256sum >/dev/null 2>&1; then h=\$(sha256sum \"\$d/\$f\" | cut -d' ' -f1)
+                elif command -v shasum >/dev/null 2>&1; then h=\$(shasum -a 256 \"\$d/\$f\" | cut -d' ' -f1)
+                elif command -v openssl >/dev/null 2>&1; then h=\$(openssl dgst -sha256 \"\$d/\$f\" | awk '{print \$NF}')
+                else h=none; fi
+                printf '%s %s\n' \"\$f\" \"\$h\"
+            else
+                printf '%s MISSING\n' \"\$f\"
+            fi
+        done
+        if [ -d \"\$d\" ]; then
+            ( cd \"\$d\" && find . -type f ! -name '.DS_Store' ! -name '*~' ! -name '*.swp' \
+                ! -name '*.swo' ! -name '*.pyc' -print ) |
+            while IFS= read -r g; do
+                g=\${g#./}
+                case \" \$known \" in
+                *\" \$g \"*) ;;
+                *) printf 'EXTRA %s\n' \"\$g\" ;;
+                esac
+            done
+        fi"
+}
+
+# Fingerprint of a manifest given on stdin: the '<relative path> <sha256>' lines,
+# sorted, hashed together. Content only - two machines holding the same payload
+# print the same fingerprint whatever their dates, owners or modes are.
+node_payload_fingerprint() {
+    awk 'NF >= 2 { print }' | LC_ALL=C sort | text_sha256
+}
+
+# SHA-256 of the standard input, with whichever tool is available (the stdin
+# twin of file_sha256).
+text_sha256() {
+    if command_exists sha256sum; then
+        sha256sum | awk '{ print $1 }'
+    elif command_exists shasum; then
+        shasum -a 256 | awk '{ print $1 }'
+    elif command_exists openssl; then
+        openssl dgst -sha256 | awk '{ print $NF }'
+    fi
+}
+
+# Files that are not identical on both sides, one line per file,
+# '<status> <relative path> <hash here> <hash there>', with status DIFFERS (both
+# exist, the contents differ), MISSING (here but not there) or EXTRA (there and
+# not part of the payload). Silent when the two manifests agree. Takes the two
+# manifests as arguments.
+node_payload_drift() {
+    local rel lh rh
+    while read -r rel lh; do
+        [ -n "$rel" ] || continue
+        rh="$(printf '%s\n' "$2" | awk -v f="$rel" '$1 == f { print $2; exit }')"
+        if [ -z "$rh" ] || [ "$rh" = "MISSING" ]; then
+            printf 'MISSING %s %s -\n' "$rel" "$lh"
+        elif [ "$lh" != "$rh" ]; then
+            printf 'DIFFERS %s %s %s\n' "$rel" "$lh" "$rh"
+        fi
+    done <<EOF
+$1
+EOF
+    printf '%s\n' "$2" | awk '$1 == "EXTRA" && $2 != "" { print "EXTRA", $2, "-", "-" }'
+}
+
+# Puts this machine's payload on the node: the tar stream is written to a
+# temporary directory next to the payload and only then swapped in, so an
+# interrupted transfer leaves the node exactly as it was. The archive is built
+# from the same file list the fingerprint is computed from (-T), so nothing else
+# can travel, and it carries the modes of this machine: the helper that the CLI
+# executes *on the host* (moodle-docker/bin/moodle-docker-compose) has to stay
+# executable there. The www-data group treatment of fix_host_permissions_linux
+# is for the writable data trees, not for read-only code, and its blanket 664
+# would strip exactly those execute bits. Returns non-zero when the node did not
+# take the payload, with ssh's own words left on stderr by the caller's shell.
+node_payload_push() {
+    local target="$1" root="$2" list payload staging
+    list="$(mktemp "${TMPDIR:-/tmp}/moodle-node-payload.XXXXXX")" || return 1
+    node_payload_files >"$list" || {
+        rm -f "$list"
+        return 1
+    }
+    payload="$(node_payload_dir "$root")"
+    staging="$root/.node-payload.staging.$$"
+    # COPYFILE_DISABLE: no AppleDouble '._' entries. --no-xattrs: the extended
+    # attributes macOS hangs on a file are not part of the payload, and shipping
+    # them only makes the node's tar print 'Ignoring unknown extended header
+    # keyword' once per file.
+    if ! COPYFILE_DISABLE=1 tar -c --no-xattrs -C "$ROOT" -f - -T "$list" |
+        ssh -o BatchMode=yes "$target" "
+            set -e
+            p=$(ctx_shell_quote "$payload")
+            s=$(ctx_shell_quote "$staging")
+            mkdir -p \"\$(dirname \"\$s\")\"
+            rm -rf \"\$s\"
+            mkdir -p \"\$s\"
+            tar -x -C \"\$s\" || { rm -rf \"\$s\"; exit 4; }
+            if [ -d \"\$p\" ]; then
+                rm -rf \"\$s.old\"
+                mv \"\$p\" \"\$s.old\" || { rm -rf \"\$s\"; exit 5; }
+            fi
+            mv \"\$s\" \"\$p\" || { rm -rf \"\$s\"; exit 6; }
+            rm -rf \"\$s.old\"
+            exit 0"; then
+        rm -f "$list"
+        return 1
+    fi
+    rm -f "$list"
+    return 0
+}
+
+usage_node() {
+    cat <<'EOF'
+Usage: moodle node prepare [context]
+       moodle node status  [context]
+
+Keep the *payload* on the machine that owns a context - a node, see
+contexts.conf - in step with this machine, and answer whether it is. The
+payload is what a node needs in order to build and run containers:
+
+  moodle-docker/              compose fragments, Apache and Mailpit assets
+  phpmoodle/                  the build context of the dev images
+  scripts/                    helper scripts
+  moodle-cs.xml               the coding-standard ruleset
+  predefined-moodle-host.hst  the hosts file the containers get
+
+About 430 KB, put in <remote-root>/node-payload. The rest of this tree
+(versions/, instances/, zip/) is data the node generates for itself and is never
+copied. 'run' is not part of the payload either: it is the CLI's own code, and
+`moodle selfcheck` delivers and compares that.
+
+Subcommands:
+  prepare   copy the payload onto the node - tar over ssh, into a temporary
+            directory that is then swapped in - and say what it did
+  status    report the payload fingerprint on both machines, and the verdict
+
+The fingerprint is computed from the content of the files only: no dates, no
+owners, no permissions. Two machines holding the same payload print the same
+fingerprint. The per-machine configuration (contexts.conf, cells.conf,
+devices.conf) is not part of the payload: it is never compared and never copied.
+A file that is in the payload directory on the node and is not part of the
+payload is reported as 'extra': the payload is what a node needs and nothing
+more. prepare replaces the whole directory, so extras go with it.
+
+Exit status: 0 aligned (for prepare: delivered), 1 the payloads differ,
+2 the target could not be asked.
+
+Arguments:
+  [context]      which context to act on (see contexts.conf); the same as the
+                 global --docker-context, and a positional name wins over it
+
+Options:
+  -h, --help     Show this help
+
+Examples:
+  moodle node status z420
+  moodle --docker-context z420 node prepare
+EOF
+}
+
+# Reads the one optional argument both subcommands take - a context name - into
+# MOODLE_CONTEXT, so the global --docker-context keeps working and a positional
+# name simply wins over it. Returns 1 when the help was printed (the caller
+# returns 0).
+node_context_arg() {
+    local ctx="" arg
+    while [ $# -gt 0 ]; do
+        arg="$1"
+        case "$arg" in
+        -h | --help)
+            usage_node
+            return 1
+            ;;
+        -*)
+            die "Unknown argument: $arg (see: moodle node -h)"
+            ;;
+        *)
+            [ -z "$ctx" ] || die "Unknown argument: $arg (see: moodle node -h)"
+            ctx="$arg"
+            ;;
+        esac
+        shift
+    done
+    if [ -n "$ctx" ]; then
+        MOODLE_CONTEXT="$ctx"
+        export MOODLE_CONTEXT
+    fi
+    return 0
+}
+
+# The pieces both subcommands need: a known context, and - when it is not this
+# machine - the ssh target and the root of the project tree over there. Fills
+# NODE_TARGET and NODE_ROOT; returns 1 when the context *is* this machine (there
+# is no node to deliver to), and dies when the context names no node at all.
+node_resolve() {
+    ctx_validate name-only
+    NODE_TARGET=""
+    NODE_ROOT=""
+    if ! ctx_is_remote "$MOODLE_CONTEXT"; then
+        return 1
+    fi
+    NODE_TARGET="$(ctx_field "$MOODLE_CONTEXT" ssh-target)"
+    NODE_ROOT="$(ctx_root "$MOODLE_CONTEXT")"
+    [ -n "$NODE_TARGET" ] ||
+        die "Docker context '$MOODLE_CONTEXT' has no ssh target in $CONTEXTS_FILE, so there is no node to deliver the payload to."
+    [ -n "$NODE_ROOT" ] ||
+        die "Docker context '$MOODLE_CONTEXT' has no remote-root in $CONTEXTS_FILE, so there is nowhere to put the payload."
+    return 0
+}
+
+cmd_node() {
+    local sub="${1:-}"
+    case "$sub" in
+    prepare)
+        shift
+        node_context_arg "$@" || return 0
+        cmd_node_prepare
+        ;;
+    status)
+        shift
+        node_context_arg "$@" || return 0
+        cmd_node_status
+        ;;
+    '')
+        usage_node
+        exit 1
+        ;;
+    *)
+        die "Unknown node subcommand: '$sub'. See: moodle node -h"
+        ;;
+    esac
+}
+
+cmd_node_status() {
+    if ! node_resolve; then
+        echo "moodle node status: context '$MOODLE_CONTEXT' is local - this machine is the machine that holds the payload."
+        echo "PAYLOAD: ALIGNED (local context, nothing to compare)"
+        return 0
+    fi
+
+    local target="$NODE_TARGET" root="$NODE_ROOT"
+    local files size manifest_here manifest_there fp_here fp_there drift summary
+    local differs missing extra status rel lh rh
+
+    echo "moodle node status: the payload of this machine against docker context '$MOODLE_CONTEXT'"
+    echo "  target: $target:$root"
+
+    ctx_ssh_probe "$target" PAYLOAD || return 2
+
+    files="$(node_payload_files | wc -l | tr -d ' ')"
+    size="$(node_payload_size_kb)"
+    echo "  payload here:  $files file(s), ${size} KB"
+    echo "  payload there: $(node_payload_dir "$root")"
+
+    manifest_here="$(node_payload_manifest_local)"
+    fp_here="$(printf '%s\n' "$manifest_here" | node_payload_fingerprint)"
+    if ! manifest_there="$(node_payload_manifest_remote "$target" "$root")"; then
+        echo "PAYLOAD: UNKNOWN - could not read the payload on $target:$root"
+        return 2
+    fi
+    fp_there="$(printf '%s\n' "$manifest_there" | node_payload_fingerprint)"
+
+    echo "  fingerprint here:  $fp_here"
+    echo "  fingerprint there: $fp_there"
+
+    drift="$(node_payload_drift "$manifest_here" "$manifest_there")"
+    if [ -z "$drift" ]; then
+        echo "PAYLOAD: ALIGNED - $files file(s) are the same here and on $target:$root"
+        return 0
+    fi
+
+    missing="$(printf '%s\n' "$drift" | awk '$1 == "MISSING" { n++ } END { print n + 0 }')"
+    differs="$(printf '%s\n' "$drift" | awk '$1 == "DIFFERS" { n++ } END { print n + 0 }')"
+    extra="$(printf '%s\n' "$drift" | awk '$1 == "EXTRA" { n++ } END { print n + 0 }')"
+    if [ "$missing" -eq "$files" ] && [ "$files" -gt 0 ]; then
+        echo "  the payload is not on $target at all"
+        echo "PAYLOAD: DIFFERS - there is no payload on $target:$(node_payload_dir "$root")"
+    else
+        echo "  files:"
+        while read -r status rel lh rh; do
+            [ -n "$status" ] || continue
+            case "$status" in
+            MISSING) printf '    %-46s %-8s %s\n' "$rel" "missing" "not there" ;;
+            DIFFERS) printf '    %-46s %-8s here=%s there=%s\n' "$rel" "differs" "${lh:0:12}" "${rh:0:12}" ;;
+            EXTRA) printf '    %-46s %-8s %s\n' "$rel" "extra" "only on the node, not part of the payload" ;;
+            esac
+        done <<EOF
+$drift
+EOF
+        summary=""
+        [ "$differs" -gt 0 ] && summary="$differs file(s) differ from this machine"
+        [ "$missing" -gt 0 ] && summary="${summary:+$summary, }$missing missing"
+        [ "$extra" -gt 0 ] && summary="${summary:+$summary, }$extra extra, not part of the payload"
+        echo "PAYLOAD: DIFFERS - $summary in $target:$(node_payload_dir "$root")"
+    fi
+    echo "  Put it there with: moodle --docker-context $MOODLE_CONTEXT node prepare"
+    return 1
+}
+
+cmd_node_prepare() {
+    if ! node_resolve; then
+        echo "moodle node prepare: context '$MOODLE_CONTEXT' is local - the payload of this machine is this working tree."
+        echo "PAYLOAD: ALIGNED (local context, nothing to copy)"
+        return 0
+    fi
+
+    local target="$NODE_TARGET" root="$NODE_ROOT"
+    local files size manifest_here manifest_there fp_here fp_there
+
+    echo "moodle node prepare: this machine's payload onto docker context '$MOODLE_CONTEXT'"
+    echo "  target: $target:$root"
+
+    ctx_ssh_probe "$target" PAYLOAD || return 2
+
+    files="$(node_payload_files | wc -l | tr -d ' ')"
+    size="$(node_payload_size_kb)"
+    echo "  payload: $files file(s), ${size} KB"
+    echo "  entries: $(node_payload_entries | tr '\n' ' ')"
+    echo "  where:   $(node_payload_dir "$root")"
+
+    manifest_here="$(node_payload_manifest_local)"
+    fp_here="$(printf '%s\n' "$manifest_here" | node_payload_fingerprint)"
+    if ! manifest_there="$(node_payload_manifest_remote "$target" "$root")"; then
+        echo "PAYLOAD: UNKNOWN - could not read the payload on $target:$root"
+        return 2
+    fi
+    fp_there="$(printf '%s\n' "$manifest_there" | node_payload_fingerprint)"
+    if [ "$fp_here" = "$fp_there" ]; then
+        echo "  already aligned: nothing copied"
+        echo "  fingerprint: $fp_here"
+        echo "PAYLOAD: ALIGNED - $files file(s) already match $target:$(node_payload_dir "$root")"
+        return 0
+    fi
+
+    echo "  copying: tar over ssh into $(node_payload_dir "$root").staging, then swapped in"
+    if ! node_payload_push "$target" "$root"; then
+        echo "Error: the payload could not be put on $target:$root" >&2
+        return 1
+    fi
+
+    if ! manifest_there="$(node_payload_manifest_remote "$target" "$root")"; then
+        echo "PAYLOAD: UNKNOWN - the payload was copied, but it could not be read back on $target:$root"
+        return 2
+    fi
+    fp_there="$(printf '%s\n' "$manifest_there" | node_payload_fingerprint)"
+    echo "  fingerprint here:  $fp_here"
+    echo "  fingerprint there: $fp_there"
+    if [ "$fp_here" = "$fp_there" ]; then
+        echo "PAYLOAD: ALIGNED - $files file(s) delivered to $target:$(node_payload_dir "$root")"
+        return 0
+    fi
+
+    while read -r status rel lh rh; do
+        [ -n "$status" ] || continue
+        case "$status" in
+        EXTRA) printf '    %-46s %-8s %s\n' "$rel" "extra" "only on the node" ;;
+        *) printf '    %-46s %-8s here=%s there=%s\n' "$rel" "$status" "${lh:0:12}" "${rh:0:12}" ;;
+        esac
+    done <<EOF
+$(node_payload_drift "$manifest_here" "$manifest_there")
+EOF
+    echo "Error: the payload did not come back identical from $target:$(node_payload_dir "$root")" >&2
+    echo "PAYLOAD: MISALIGNED - the copy and this machine disagree"
+    return 1
 }
 
 # SHA-256 of a local file, with whichever tool is available (sha256sum on Linux,
@@ -6704,6 +7194,17 @@ main() {
     # there, where the question makes no sense).
     if [ "$COMMAND" = "selfcheck" ]; then
         cmd_selfcheck "$@"
+        return $?
+    fi
+
+    # 'node' delivers the payload *to* the machine that owns the context and
+    # compares it with the one here: like selfcheck, it asks about the target and
+    # must be able to answer "not aligned" or "not reachable" without deploying
+    # anything, so it neither goes through ctx_validate (which would deploy the
+    # code and die on an unreachable target) nor through context_exec (which
+    # would run it over there, where the question makes no sense).
+    if [ "$COMMAND" = "node" ]; then
+        cmd_node "$@"
         return $?
     fi
 
