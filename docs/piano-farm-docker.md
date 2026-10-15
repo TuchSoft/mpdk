@@ -276,11 +276,18 @@ l'immagine sbagliata.
   l'unico file tenuto allineato è `run`, che la CLI copia da sé (md5 identico). Da progettare: il
   codice sulla farm diventa una **consegna verificabile**, non un secondo sorgente. *(Il primo
   pezzo è fatto: `moodle node prepare/status`, fase 2.1.)*
-- **I volumi delle istanze** (da decidere, 15/10). Oggi sono persistiti **solo il codice**
-  (bind mount su `instances/<nome>/www`) e **il database** (volume nominato). Il **data root** e
-  **i siti di prova di Behat** vivono nello strato del contenitore: verificato, `mount` non li
-  vede e `df` risponde `overlay`. Quando il contenitore viene ricreato **si perdono**, e la run
-  successiva li re-installa in silenzio (`ensure_test_environments`, minuti di lavoro). Il modello
-  coerente è **immagine per versione + un volume nominato per istanza**, che farebbe sparire anche
-  la trappola dei permessi e ridurrebbe `versions/` a "quel che serve per **costruire**". Da
-  decidere **prima di 2.2**, perché cambia cosa il nodo deve portarsi dietro.
+- **I volumi delle istanze: misurato il 15/10, la risposta è sì.** Oggi sono persistiti solo il
+  codice (bind sull'host) e il database; **data root e siti di prova vivono nello strato del
+  contenitore** (`mount` non li vede, `df` risponde `overlay`), quindi una ricreazione li perde e
+  la run successiva li re-installa in silenzio. Prova: due contenitori identici, uno con tre volumi
+  (`/var/www/html`, `/var/www/moodledata`, `/var/www/behatdata`) e uno senza, poi ricreati entrambi.
+  **Quello con i volumi conserva tutto, quello senza perde tutto.** In più il volume sull'albero
+  **si popola da sé col codice dell'immagine** (22 file, gli stessi) e **mantiene la proprietà
+  `www-data www-data`**, quindi `www-data` scrive senza la ricetta dei permessi. Conseguenze:
+  `versions/` (3,2 GB) torna a essere "quel che serve per **costruire**" invece che un dato di ogni
+  nodo; spariscono le copie sull'host e la trappola dei permessi; i siti di prova non si
+  re-installano più a ogni ricreazione. Costo: l'albero non è più una cartella normale sul Mac,
+  quindi `sync`, ispezione e backup passano da un contenitore d'appoggio. Il **dev resta col bind**:
+  lì il bind è il punto, si modifica il codice dal vivo.
+- **Ed è la forma di 2.2**: con i volumi, il nodo non porta più `versions/` e i percorsi del nodo
+  diventano **nomi di volume**, non cartelle dell'host.
