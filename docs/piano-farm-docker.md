@@ -1,0 +1,232 @@
+# Piano — farm di test Moodle, solo Docker
+
+Autore: Joanna. Data: 15/10/2026. Stato: **regole approvate da Mattia**, in esecuzione.
+Input dell'audit: `docs/audit-test-cli-2026-10-15.md`.
+
+---
+
+## 1. Obiettivo
+
+Un solo comando lancia i test. Il CLI `moodle` decide da sé quante e quali risorse usare,
+le prepara, esegue, raccoglie i risultati e ripulisce. Nessun file nella home, nessun
+passaggio a mano. La macchina viene saturata restando entro le sue capacità, non oltre.
+
+---
+
+## 2. Vocabolario
+
+| Termine | Significato |
+|---|---|
+| **Istanza** | una copia di Moodle in Docker. Il "palazzo". |
+| **Slot** | un sito di prova dentro un'istanza, con database e cartella propri. La "stanza". |
+| **Postazione** | slot in uso, cioè un test che gira adesso. |
+| **Pool caldo** | gli slot già preparati e pronti a partire. |
+| **Job** | un lavoro che il CLI lancia e sorveglia: un test, una suite, un controllo. |
+
+---
+
+## 3. Le regole
+
+**R1. Una sola porta d'ingresso.** I test si lanciano solo con il comando `moodle`. Nessuno
+script nella home, nessuna sequenza a mano: se il comando non sa fare una cosa, si estende il
+comando. E quella porta **rifiuta in modo esplicito** quello che non capisce (nome plugin,
+argomenti, precondizioni): mai una correzione silenziosa.
+
+**R2. La macchina dichiara la sua capacità.** Prima di ogni run: core, memoria libera, disco,
+carico attuale. Quante parti in parallelo si calcola da lì, non si scrive a mano.
+
+**R3. Saturata, non superata.** Il comando tiene il carico vicino al numero di core; se lo
+supera, riduce da solo.
+
+**R4. Prenotazione per slot.** L'unità di capacità è lo **slot**, non l'istanza: due lavori
+possono stare sulla stessa istanza solo su slot diversi, e mai sullo stesso slot.
+
+**R5. La divisione si decide una volta sola.** Una testa divide la suite, lo stesso piano vale
+per tutte le postazioni, e alla fine c'è un **controllo di copertura**: nessuno scenario
+mancante, nessuno doppio.
+
+**R6. Un risultato unico.** Un riepilogo per la run, non N registri da leggere a mano.
+
+**R7. I dispositivi stanno fuori dall'automazione.** Solo Docker. VM Windows ed emulatori
+Android restano spenti, uso manuale se servono.
+
+**R8. Il CLI si collauda da solo.** Un banco di prova che verifica anche i casi che **devono**
+fallire.
+
+**R9. L'ambiente non mente.** Prima di eseguire, il CLI confronta ambiente di prova e codice
+(config Behat, versione, plugin montati) e lo **rigenera da sé**. Un run non parte su un
+ambiente vecchio, e "zero scenari" non è mai un successo. *(dall'audit: era la causa n.1 dei
+fallimenti dichiarata dall'agente)*
+
+**R10. Il ciclo corto è un comando.** Un singolo scenario, o una singola classe, si lancia con
+un comando documentato. Le impostazioni che il CLI legge e scrive sono quelle **dell'ambiente
+di prova** (profili Behat, timeout, viewport, prefissi, cartelle dati), **non di un sito**: su
+un'istanza di test il sito **non esiste** (`up_testing` copia l'albero di Moodle, installa
+composer e inizializza solo gli ambienti PHPUnit e Behat; il prefisso `m_` non viene mai
+creato), quindi `admin/cli/cfg.php` e le impostazioni di sito non sono disponibili lì. La
+configurazione di prova vive nelle feature e nel profilo Behat, dove è ripetibile e versionata.
+*(dall'audit)*
+
+**R11. Si vede e si ferma.** Ogni job dichiara l'avanzamento mentre gira e si può fermare.
+*(dall'audit)*
+
+**R12. I risultati sono dati.** Ogni job produce un risultato strutturato, non solo un log:
+scenari, esiti, firme d'errore. Il report leggibile è la sua resa, non la sua unica forma.
+*(dall'audit)*
+
+---
+
+## 4. Cosa entra nel giro
+
+| Famiglia | Cos'è | Browser? | Peso | Come si parallelizza |
+|---|---|---|---|---|
+| **Behat** | i test di interfaccia su tema e plugin: la suite lunga | sì | pesante: un browser e circa un core per test | **slot** (R4) |
+| **PHPUnit** | i test di logica | no | leggero, pochi secondi | **job isolati** |
+| **Qualità statica** (`checklist`, ex `check`) | phplint, phpcs, phpmd, mustache, gulp lint | no | leggero | **job isolati** |
+
+Due precisazioni.
+
+**`moodle check` non fa test.** È **deprecato**: senza `--force` non esegue nulla. Il suo
+successore è `moodle checklist`. Entrambi eseguono controlli di **qualità statica** con
+`moodle-plugin-ci`, in serie, dentro il contenitore di una istanza. Oggi non sono collegati a
+nessuna pianificazione.
+
+**`moodle test` fa entrambi: prima PHPUnit, poi Behat.** Da qui uno spreco già misurato:
+`matrix run` lancia `moodle test` **una volta per cella**, quindi esegue **PHPUnit una volta
+per cella**. Con tre celle si paga tre volte lo stesso PHPUnit, che non dipende dal browser.
+Va eseguito una volta e riportato una volta.
+
+Conseguenza: **Behat consuma slot; PHPUnit e i controlli statici sono job leggeri** che il CLI
+incastra nella capacità che avanza.
+
+---
+
+## 5. Come il CLI decide
+
+1. **Misura**: core, memoria libera, disco, carico attuale (R2).
+2. **Calcola le postazioni**: `min(core − 1, memoria disponibile / costo per test misurato)`.
+   Il costo per test esce dall'esperimento (§10), non è un numero inventato.
+3. **Sceglie la forma più economica**: il **minor numero di istanze** capace di offrire quelle
+   postazioni. Se la misura dice che una istanza con molti slot va male, la forma cambia da sé.
+4. **Guarda il pool caldo**: se basta, parte subito; se no, prepara solo gli slot mancanti.
+5. **Sorveglia**: se il carico supera la soglia, non lancia il pezzo successivo e lo mette in
+   coda (R3).
+6. **Report unico** (§8), poi **riordino**: gli slot e le istanze preparati solo per questa run
+   si spengono.
+
+---
+
+## 6. Overhead e risposta rapida
+
+Il costo di "caldo" è quasi tutto **tempo di preparazione**, non risorse tenute occupate:
+
+- una istanza accesa ma inerte: **~1,2-1,5 GB di memoria** (misurato);
+- uno slot preparato: **~10 MB di cartella dati** più le sue tabelle nel database, zero CPU
+  finché non gira un test (misurato su `behatrun1`: 9,3 MB).
+
+Per riferimento, un'istanza intera è **761 MB di codice Moodle + 124 MB per 11 siti di prova**
+(misurato su `learnflow-1`). Tenere slot pronti costa quindi quasi niente: quello che costa
+**minuti** è *installare* uno slot, non conservarlo.
+
+Proposta:
+- **1 istanza sempre accesa con un pool caldo di 8 slot.** Oggi teniamo 6 istanze accese e
+  fino a 60 siti di prova possibili, per usarne 10.
+- **Test singolo**: parte subito dal pool caldo, senza preparare niente (R10).
+- **Suite intera**: se le postazioni stanno nel pool parte in secondi; altrimenti il CLI
+  prepara il resto (minuti) o la spezza in ondate, e lo dice.
+- **Oltre il pool**: istanze aggiuntive create e distrutte dalla run.
+
+Due misure obbligatorie, dentro il collaudo:
+1. **Tempo dal comando al primo test che gira**, a pool caldo e a pool freddo.
+2. **Overhead del CLI stesso**: ogni comando passa da `context_exec` (sul contesto remoto
+   ri-esegue lo script via SSH) e ogni passo tocca `docker compose`. Per un test singolo questo
+   è il costo dominante, ed è esattamente il caso "lancio un test e voglio la risposta adesso".
+
+---
+
+## 7. Divisione e copertura (R5)
+
+1. **Una testa sola divide** la suite in K parti, una per postazione.
+2. Lo **stesso** piano di divisione viene imposto a tutte le postazioni. Oggi ogni istanza lo
+   ricalcola per conto suo: se le istanze non sono identiche, "la parte 1" non è la stessa cosa
+   su due istanze.
+3. Alla fine, **controllo di copertura**: l'unione delle parti deve essere esattamente la
+   suite, senza mancanti né doppioni. Se non torna, la run è dichiarata non valida.
+
+---
+
+## 8. Report unico (R6, R12)
+
+**IssueReporter** è il pezzo giusto e c'è già: libreria di Mattia, usata da `moodle-checklist`,
+già presente nell'immagine del CLI.
+
+- **Sa leggere**: JUnit, checkstyle, phpcs, sarif, sonarqube, GitLab. **Sa scrivere**: testo,
+  markdown, HTML.
+- Struttura **ad albero**: report radice + report figli. Per noi: radice = la run, figli =
+  plugin/postazione, nipoti = i singoli difetti.
+- Behat e PHPUnit **scrivono già JUnit** da soli.
+
+Il report leggibile è la resa; sotto c'è il **risultato strutturato per job** (R12), che è la
+cosa che manca oggi e che entrambi gli agenti hanno chiesto.
+
+---
+
+## 9. Cosa esce dal perimetro (R7)
+
+- **Fuori dall'automazione**: emulatore Android e VM Windows. Spenti e dormienti dallo
+  15/10/2026, uso manuale se servono. **Tolti dall'avvio automatico**: non tornano su da soli.
+- **Via dal CLI**: celle device, indirizzi della VM, `adb`.
+- **Via dalla macchina**: i foglietti nella home (`baseline.sh`, `launch-cells.sh`,
+  `sync-all.sh`, `cell-prep.sh`, `dryrun.sh`).
+- **Il "telefono" resta**, ma è **Chrome in emulazione mobile** dentro il contenitore: stesso
+  browser, zero memoria in più, e arriva ai 375 px che ci avevano bloccato.
+
+---
+
+## 10. Collaudo del CLI (R8) ed esperimento
+
+Il CLI è stato aggiornato in fretta e mai provato. Serve un banco di prova con **due istanze
+finte** che verifica anche i casi che **devono** fallire: device assente, endpoint che non
+risponde, run che non produce nessuno scenario, pool esaurito, divisione che non copre,
+ambiente vecchio (R9), nome plugin in forma non valida (che oggi crea una copia doppia in
+silenzio).
+
+Dentro il banco, l'**esperimento delle forme**: stesso lavoro su 1×8, 2×4, 4×2 e 5×2
+(quest'ultima è quella di oggi), misurando tempo, carico, memoria di picco e soprattutto
+**fallimenti**. Da lì escono il costo per test e il numero di postazioni che la macchina regge:
+i due numeri che l'albero di §5 usa.
+
+---
+
+## 11. Fasi
+
+| # | Fase | Stato |
+|---|---|---|
+| 0 | **Interviste ai due agenti**: cosa non ha funzionato dal loro punto di vista | **chiusa** (verbale in `docs/audit-test-cli-2026-10-15.md`) |
+| 1 | **Le regole nel repo**: questo documento, R1-R12 | **chiusa** |
+| 2 | **Banco di prova del CLI** (R8) **sulla z420**, con dentro l'esperimento delle forme | da fare |
+| 3 | **Misura della macchina + pool caldo** (§5, §6) | da fare |
+| 4 | **Divisione unica + copertura** (§7) | da fare |
+| 5 | **Report unico** (§8) e risultato strutturato per job (R12) | da fare |
+| 6 | **Pulizia**: foglietti via, istanze ridotte al pool | da fare |
+
+Il banco sta **sulla farm**, non sul Mac: è la macchina che si misura e il cui contesto remoto
+va esercitato (decisione di Mattia, 15/10).
+
+Metodo: un worker solo riusato, una richiesta per volta, controllo fra un pezzo e l'altro,
+nell'ordine che decide Mattia. Mai più di un pezzo in volo sullo stesso file. Collaudo e push
+miei.
+
+---
+
+## 12. Aperto
+
+- **Numero di slot per istanza e numero di istanze**: lo decide l'esperimento (fase 2). La
+  forma di partenza proposta è quella di §6.
+- **`win11-lab` e i tre AVD**: deciso il 15/10 — spenti e dormienti, niente cancellazioni,
+  tolti dall'avvio automatico. I dati degli AVD (13 GB) sono spostati su `/mnt/vm`, così `sdd`
+  resta libera per Docker (da 83% a 69% di occupazione).
+- **Il codice della CLI vive in due posti** (Mac e farm) e la copia sulla farm è **un clone che
+  deriva**, non una consegna: l'ultimo commit lì è del **10/10** mentre il Mac è al **12/10**, e
+  l'unico file tenuto allineato è `run`, che la CLI copia da sé (md5 identico). Da progettare: il
+  codice sulla farm diventa una **consegna verificabile**, non un secondo sorgente.
