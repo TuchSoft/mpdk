@@ -84,3 +84,9 @@ Run `moodle help` for the full command list, or `moodle <command> -h` for a comm
   - Gas Mask file: `~/Library/Gas Mask/Local/Moodle versions - local.hst`
   - System hosts: `/etc/hosts` (requires sudo/Touch ID prompt on first add)
   - Adding to `/etc/hosts` ensures the hostname resolves even when Gas Mask hasn't reloaded.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Copyright 2025-2026 TuchSoft OÜ.
